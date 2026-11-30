@@ -1,7 +1,10 @@
 package openai
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -14,12 +17,12 @@ import (
 	"github.com/danielmiessler/fabric/internal/i18n"
 	debuglog "github.com/danielmiessler/fabric/internal/log"
 	"github.com/danielmiessler/fabric/internal/plugins"
-	openai "github.com/openai/openai-go"
-	"github.com/openai/openai-go/option"
-	"github.com/openai/openai-go/packages/pagination"
-	"github.com/openai/openai-go/responses"
-	"github.com/openai/openai-go/shared"
-	"github.com/openai/openai-go/shared/constant"
+	openai "github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v3/packages/pagination"
+	"github.com/openai/openai-go/v3/responses"
+	"github.com/openai/openai-go/v3/shared"
+	"github.com/openai/openai-go/v3/shared/constant"
 )
 
 func NewClient() (ret *Client) {
@@ -66,15 +69,17 @@ type Client struct {
 	ApiClient           *openai.Client
 	ImplementsResponses bool // Whether this provider supports the Responses API
 	httpClient          *http.Client
-	// webSearchToolName, when non-empty, overrides the default
-	// "web_search_preview" tool name emitted on the Responses API.
-	// Used by OpenAI-compatible providers whose upstream API expects a
-	// different tool type string (xAI expects "web_search").
+	// webSearchToolName replaces "web_search_preview" when set. xAI needs "web_search".
 	webSearchToolName string
-	// enableXSearch, when true, appends an additional "x_search" tool
-	// entry alongside the web search tool when Search is enabled.
-	// This is an xAI-specific live search grounding tool.
+	// enableXSearch adds the xAI "x_search" tool next to the web search tool.
 	enableXSearch bool
+	// sessionHeaderName, when non-empty, is the request header used to carry a
+	// stable per-conversation session ID (e.g. OpenCode's "x-opencode-session").
+	sessionHeaderName string
+	// userAgent, when non-empty, overrides the SDK's default User-Agent header.
+	userAgent string
+	// responseParamsHook, when set, changes each Responses API request after Fabric builds it.
+	responseParamsHook func(*responses.ResponseNewParams)
 }
 
 // SetResponsesAPIEnabled configures whether to use the Responses API
@@ -82,10 +87,10 @@ func (o *Client) SetResponsesAPIEnabled(enabled bool) {
 	o.ImplementsResponses = enabled
 }
 
-// SetWebSearchToolName overrides the default "web_search_preview" tool
-// name emitted on the Responses API when Search is enabled. Pass an empty
-// string to keep the OpenAI default. Non-OpenAI providers (for example,
-// xAI) may require "web_search" instead.
+// SetWebSearchToolName replaces the "web_search_preview" tool type that the
+// Responses API request has when Search is true. A name that is not empty
+// also selects the web_search tool param (OfWebSearch). An empty name keeps
+// the OpenAI default. xAI uses "web_search".
 func (o *Client) SetWebSearchToolName(name string) {
 	o.webSearchToolName = name
 }
@@ -97,7 +102,38 @@ func (o *Client) SetEnableXSearch(enabled bool) {
 	o.enableXSearch = enabled
 }
 
-// checkImageGenerationCompatibility warns if the model doesn't support image generation
+// SetSessionHeaderName sets the request header used to carry a stable
+// per-conversation session ID (for example, OpenCode's "x-opencode-session").
+// Pass an empty string to disable.
+func (o *Client) SetSessionHeaderName(name string) {
+	o.sessionHeaderName = name
+}
+
+// SetUserAgent overrides the User-Agent header sent with chat and responses
+// requests. Pass an empty string to keep the SDK's default.
+func (o *Client) SetUserAgent(userAgent string) {
+	o.userAgent = userAgent
+}
+
+// SetResponseParamsHook sets a function that changes each Responses API
+// request after Fabric builds it. Perplexity uses it to select presets.
+func (o *Client) SetResponseParamsHook(hook func(*responses.ResponseNewParams)) {
+	o.responseParamsHook = hook
+}
+
+// requestOptions returns per-request options that attach Fabric's session ID
+// and User-Agent headers when configured. Providers that do not set these
+// values get an empty slice, preserving default behavior.
+func (o *Client) requestOptions(sessionID string) (ret []option.RequestOption) {
+	if o.sessionHeaderName != "" && sessionID != "" {
+		ret = append(ret, option.WithHeader(o.sessionHeaderName, sessionID))
+	}
+	if o.userAgent != "" {
+		ret = append(ret, option.WithHeader("User-Agent", o.userAgent))
+	}
+	return
+}
+
 func checkImageGenerationCompatibility(model string) {
 	if !supportsImageGeneration(model) {
 		fmt.Fprintf(os.Stderr, "%s", fmt.Sprintf(i18n.T("openai_warning_model_no_image_generation"),
@@ -106,6 +142,10 @@ func checkImageGenerationCompatibility(model string) {
 }
 
 func (o *Client) configure() (ret error) {
+	// With no base URL, the SDK reads OPENAI_BASE_URL from the environment.
+	if ret = plugins.RequireSecureBaseURL(cmp.Or(o.ApiBaseURL.Value, os.Getenv("OPENAI_BASE_URL"))); ret != nil {
+		return
+	}
 	opts := []option.RequestOption{option.WithAPIKey(o.ApiKey.Value)}
 	if o.ApiBaseURL.Value != "" {
 		opts = append(opts, option.WithBaseURL(o.ApiBaseURL.Value))
@@ -113,7 +153,7 @@ func (o *Client) configure() (ret error) {
 	client := openai.NewClient(opts...)
 	o.ApiClient = &client
 
-	// Initialize HTTP client for direct API calls (reused across requests)
+	// httpClient serves the direct /models fetch, which bypasses the SDK.
 	o.httpClient = &http.Client{
 		Timeout: 10 * time.Second,
 	}
@@ -126,13 +166,10 @@ func (o *Client) ListModels(ctx context.Context) (ret []string, err error) {
 		for _, mod := range page.Data {
 			ret = append(ret, mod.ID)
 		}
-		// SDK succeeded - return the result even if empty
 		return ret, nil
 	}
 
-	// SDK returned an error - fall back to direct API fetch.
-	// Some providers (e.g., GitHub Models) return non-standard response formats
-	// that the SDK fails to parse.
+	// Some providers return a format that the SDK cannot parse. Fall back to a direct fetch.
 	debuglog.Debug(debuglog.Basic, "SDK Models.List failed for %s: %v, falling back to direct API fetch\n", o.GetName(), err)
 	return FetchModelsDirectly(ctx, o.ApiBaseURL.Value, o.ApiKey.Value, o.GetName(), o.httpClient)
 }
@@ -140,11 +177,12 @@ func (o *Client) ListModels(ctx context.Context) (ret []string, err error) {
 func (o *Client) SendStream(
 	ctx context.Context, msgs []*chat.ChatCompletionMessage, opts *domain.ChatOptions, channel chan domain.StreamUpdate,
 ) (err error) {
-	// Use Responses API for OpenAI, Chat Completions API for other providers
 	if o.supportsResponsesAPI() {
-		return o.sendStreamResponses(ctx, msgs, opts, channel)
+		err = o.sendStreamResponses(ctx, msgs, opts, channel)
+	} else {
+		err = o.sendStreamChatCompletions(ctx, msgs, opts, channel)
 	}
-	return o.sendStreamChatCompletions(ctx, msgs, opts, channel)
+	return withProviderErrorMessage(err)
 }
 
 func (o *Client) sendStreamResponses(
@@ -153,47 +191,86 @@ func (o *Client) sendStreamResponses(
 	defer close(channel)
 
 	req := o.buildResponseParams(msgs, opts)
-	stream := o.ApiClient.Responses.NewStreaming(ctx, req)
+	stream := o.ApiClient.Responses.NewStreaming(ctx, req, o.requestOptions(opts.SessionID)...)
+	var sources []string
+	var usage *domain.UsageMetadata
+	var failure error
 	for stream.Next() {
 		event := stream.Current()
 		switch event.Type {
+		case string(constant.ResponseCompleted("").Default()):
+			completed := event.AsResponseCompleted()
+			sources = searchResultSources(&completed.Response)
+			usage = responseUsage(completed.Response)
+		case string(constant.ResponseIncomplete("").Default()):
+			// max_output_tokens, a content filter, or a reasoning budget ends
+			// the stream here. The event still carries response.usage.
+			incomplete := event.AsResponseIncomplete()
+			sources = searchResultSources(&incomplete.Response)
+			usage = responseUsage(incomplete.Response)
+		case string(constant.ResponseFailed("").Default()):
+			// A failed response ends the stream without an SDK error.
+			failed := event.AsResponseFailed()
+			e := failed.Response.Error
+			failure = fmt.Errorf("response failed: %s (%s)", e.Message, e.Code)
+			usage = responseUsage(failed.Response)
 		case string(constant.ResponseOutputTextDelta("").Default()):
 			channel <- domain.StreamUpdate{
 				Type:    domain.StreamTypeContent,
 				Content: event.AsResponseOutputTextDelta().Delta,
 			}
 		case string(constant.ResponseOutputTextDone("").Default()):
-			// The Responses API sends the full text again in the
-			// final "done" event. Since we've already streamed all
-			// delta chunks above, sending it would duplicate the
-			// output. Ignore it here to prevent doubled results.
+			// The done event repeats the text that the delta events already sent.
 			continue
 		}
 	}
-	if stream.Err() == nil {
-		channel <- domain.StreamUpdate{
-			Type:    domain.StreamTypeContent,
-			Content: "\n",
-		}
+	if err := stream.Err(); err != nil {
+		return err
 	}
-	return stream.Err()
+	if usage != nil {
+		channel <- domain.StreamUpdate{Type: domain.StreamTypeUsage, Usage: usage}
+	}
+	if failure != nil {
+		return failure
+	}
+	content := "\n"
+	if len(sources) > 0 {
+		content = sourcesHeader + strings.Join(sources, "\n") + "\n"
+	}
+	channel <- domain.StreamUpdate{
+		Type:    domain.StreamTypeContent,
+		Content: content,
+	}
+	return nil
 }
 
 func (o *Client) Send(ctx context.Context, msgs []*chat.ChatCompletionMessage, opts *domain.ChatOptions) (ret string, err error) {
-	// Use Responses API for OpenAI, Chat Completions API for other providers
 	if o.supportsResponsesAPI() {
-		return o.sendResponses(ctx, msgs, opts)
+		ret, err = o.sendResponses(ctx, msgs, opts)
+	} else {
+		ret, err = o.sendChatCompletions(ctx, msgs, opts)
 	}
-	return o.sendChatCompletions(ctx, msgs, opts)
+	return ret, withProviderErrorMessage(err)
+}
+
+// withProviderErrorMessage adds the provider message and code to an API error.
+// In v3, the SDK error text has only the HTTP status.
+func withProviderErrorMessage(err error) error {
+	var apiErr *openai.Error
+	if !errors.As(err, &apiErr) || apiErr.Message == "" {
+		return err
+	}
+	if apiErr.Code != "" {
+		return fmt.Errorf("%w: %s (%s)", err, apiErr.Message, apiErr.Code)
+	}
+	return fmt.Errorf("%w: %s", err, apiErr.Message)
 }
 
 func (o *Client) sendResponses(ctx context.Context, msgs []*chat.ChatCompletionMessage, opts *domain.ChatOptions) (ret string, err error) {
-	// Warn if model doesn't support image generation when image file is specified
 	if opts.ImageFile != "" {
 		checkImageGenerationCompatibility(opts.Model)
 	}
 
-	// Validate model supports image generation if image file is specified
 	if opts.ImageFile != "" && !supportsImageGeneration(opts.Model) {
 		return "", fmt.Errorf("%s", fmt.Sprintf(i18n.T("openai_model_no_image_generation"), opts.Model, strings.Join(ImageGenerationSupportedModels, ", ")))
 	}
@@ -201,11 +278,10 @@ func (o *Client) sendResponses(ctx context.Context, msgs []*chat.ChatCompletionM
 	req := o.buildResponseParams(msgs, opts)
 
 	var resp *responses.Response
-	if resp, err = o.ApiClient.Responses.New(ctx, req); err != nil {
+	if resp, err = o.ApiClient.Responses.New(ctx, req, o.requestOptions(opts.SessionID)...); err != nil {
 		return
 	}
 
-	// Extract and save images if requested
 	if err = o.extractAndSaveImages(resp, opts); err != nil {
 		return
 	}
@@ -214,7 +290,6 @@ func (o *Client) sendResponses(ctx context.Context, msgs []*chat.ChatCompletionM
 	return
 }
 
-// supportsResponsesAPI determines if the provider supports the new Responses API
 func (o *Client) supportsResponsesAPI() bool {
 	return o.ImplementsResponses
 }
@@ -223,6 +298,7 @@ func (o *Client) NeedsRawMode(modelName string) bool {
 	openaiModelsPrefixes := []string{
 		"glm",
 		"gpt-5",
+		"gpt-6",
 		"o1",
 		"o3",
 		"o4",
@@ -274,46 +350,37 @@ func (o *Client) buildResponseParams(
 		},
 	}
 
-	// Add tools if enabled
 	var tools []responses.ToolUnionParam
 
-	// Add web search tool if enabled. The default tool name is OpenAI's
-	// "web_search_preview", but providers may override it (for example,
-	// xAI's Responses API requires "web_search").
 	if opts.Search {
-		searchToolName := responses.WebSearchToolType("web_search_preview")
-		if o.webSearchToolName != "" {
-			searchToolName = responses.WebSearchToolType(o.webSearchToolName)
-		}
-		webSearchTool := responses.ToolParamOfWebSearchPreview(searchToolName)
-
-		// Add user location if provided. Only attach when the caller
-		// asked for it; xAI rejects unexpected location payloads.
-		if opts.SearchLocation != "" {
-			webSearchTool.OfWebSearchPreview.UserLocation = responses.WebSearchToolUserLocationParam{
-				Type:     "approximate",
-				Timezone: openai.String(opts.SearchLocation),
+		var webSearchTool responses.ToolUnionParam
+		// Attach a location only on request. xAI rejects an unexpected location payload.
+		if o.webSearchToolName == "" {
+			webSearchTool = responses.ToolParamOfWebSearchPreview(responses.WebSearchPreviewToolTypeWebSearchPreview)
+			if opts.SearchLocation != "" {
+				webSearchTool.OfWebSearchPreview.UserLocation = responses.WebSearchPreviewToolUserLocationParam{
+					Type:     "approximate",
+					Timezone: openai.String(opts.SearchLocation),
+				}
+			}
+		} else {
+			webSearchTool = responses.ToolParamOfWebSearch(responses.WebSearchToolType(o.webSearchToolName))
+			if opts.SearchLocation != "" {
+				webSearchTool.OfWebSearch.UserLocation = responses.WebSearchToolUserLocationParam{
+					Type:     "approximate",
+					Timezone: openai.String(opts.SearchLocation),
+				}
 			}
 		}
-
 		tools = append(tools, webSearchTool)
 
-		// Append xAI's live "x_search" tool when the provider opts in.
-		// The xAI Responses API accepts a bare {"type":"x_search"}
-		// entry with no other required fields. We reuse the SDK's
-		// WebSearchToolParam as a minimal container since every other
-		// field is omitzero and will be elided during JSON marshalling.
+		// xAI accepts a bare {"type":"x_search"} entry. OfWebSearch is the
+		// container for it. Its other fields are omitzero, so the JSON has only "type".
 		if o.enableXSearch {
-			xSearchTool := responses.ToolUnionParam{
-				OfWebSearchPreview: &responses.WebSearchToolParam{
-					Type: responses.WebSearchToolType("x_search"),
-				},
-			}
-			tools = append(tools, xSearchTool)
+			tools = append(tools, responses.ToolParamOfWebSearch(responses.WebSearchToolType("x_search")))
 		}
 	}
 
-	// Add image generation tool if needed
 	tools = o.addImageGenerationTool(opts, tools)
 
 	if len(tools) > 0 {
@@ -333,7 +400,7 @@ func (o *Client) buildResponseParams(
 			ret.MaxOutputTokens = openai.Int(int64(opts.MaxTokens))
 		}
 
-		// Add parameters not officially supported by Responses API as extra fields
+		// The Responses API has no fields for these parameters. Send them as extra fields.
 		extraFields := make(map[string]any)
 		if opts.PresencePenalty != 0 {
 			extraFields["presence_penalty"] = opts.PresencePenalty
@@ -347,6 +414,9 @@ func (o *Client) buildResponseParams(
 		if len(extraFields) > 0 {
 			ret.SetExtraFields(extraFields)
 		}
+	}
+	if o.responseParamsHook != nil {
+		o.responseParamsHook(&ret)
 	}
 	return
 }
@@ -386,7 +456,7 @@ func convertMessage(msg chat.ChatCompletionMessage) responses.ResponseInputItemU
 func (o *Client) extractText(resp *responses.Response) (ret string) {
 	var textParts []string
 	var citations []string
-	citationMap := make(map[string]bool) // To avoid duplicate citations
+	citationMap := make(map[string]bool)
 
 	for _, item := range resp.Output {
 		if item.Type == "message" {
@@ -395,7 +465,6 @@ func (o *Client) extractText(resp *responses.Response) (ret string) {
 					outputText := c.AsOutputText()
 					textParts = append(textParts, outputText.Text)
 
-					// Extract citations from annotations
 					for _, annotation := range outputText.Annotations {
 						if annotation.Type == "url_citation" {
 							urlCitation := annotation.AsURLCitation()
@@ -415,11 +484,52 @@ func (o *Client) extractText(resp *responses.Response) (ret string) {
 
 	ret = strings.Join(textParts, "")
 
-	// Append citations if any were found
+	citations = append(citations, searchResultSources(resp)...)
 	if len(citations) > 0 {
-		ret += "\n\n## Sources\n\n" + strings.Join(citations, "\n")
+		ret += sourcesHeader + strings.Join(citations, "\n")
 	}
 
+	return
+}
+
+// responseUsage reads the token counts OpenAI puts on a terminal Responses
+// event. A zero total means the event did not report usage.
+func responseUsage(resp responses.Response) *domain.UsageMetadata {
+	u := resp.Usage
+	if u.TotalTokens == 0 {
+		return nil
+	}
+	return &domain.UsageMetadata{
+		InputTokens:  int(u.InputTokens),
+		OutputTokens: int(u.OutputTokens),
+		TotalTokens:  int(u.TotalTokens),
+	}
+}
+
+const sourcesHeader = "\n\n## Sources\n\n"
+
+// searchResultSources lists the results of the Perplexity "search_results"
+// output items. The result IDs agree with the [n] markers in the answer text.
+func searchResultSources(resp *responses.Response) (ret []string) {
+	for _, item := range resp.Output {
+		if item.Type != "search_results" {
+			continue
+		}
+		var parsed struct {
+			Results []struct {
+				ID    int    `json:"id"`
+				Title string `json:"title"`
+				URL   string `json:"url"`
+			} `json:"results"`
+		}
+		if err := json.Unmarshal([]byte(item.RawJSON()), &parsed); err != nil {
+			debuglog.Debug(debuglog.Basic, "cannot parse search_results item: %v\n", err)
+			continue
+		}
+		for _, r := range parsed.Results {
+			ret = append(ret, fmt.Sprintf("- [%d] [%s](%s)", r.ID, r.Title, r.URL))
+		}
+	}
 	return
 }
 

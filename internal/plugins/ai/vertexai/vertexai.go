@@ -6,13 +6,15 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/anthropics/anthropic-sdk-go"
-	"github.com/anthropics/anthropic-sdk-go/vertex"
+	"github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/anthropics/anthropic-sdk-go/v2/option"
+	"github.com/anthropics/anthropic-sdk-go/v2/vertex"
 	"github.com/danielmiessler/fabric/internal/chat"
 	"github.com/danielmiessler/fabric/internal/domain"
 	"github.com/danielmiessler/fabric/internal/i18n"
 	debuglog "github.com/danielmiessler/fabric/internal/log"
 	"github.com/danielmiessler/fabric/internal/plugins"
+	anthropicplugin "github.com/danielmiessler/fabric/internal/plugins/ai/anthropic"
 	"github.com/danielmiessler/fabric/internal/plugins/ai/geminicommon"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -23,7 +25,23 @@ const (
 	cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
 	defaultRegion      = "global"
 	defaultMaxTokens   = 4096
+
+	// legacyVertexAPIVersion is the Vertex AI name of the API version that
+	// accepts temperature and top_p (anthropic.LegacyAPIVersion). SDK v1 sent it.
+	legacyVertexAPIVersion = "vertex-2023-10-16"
 )
+
+// samplingOptions returns the anthropic plugin's sampling options for Vertex AI.
+// Vertex AI reads the API version from the anthropic_version body field. The SDK
+// copies the header into that field only when the body has no such field, so
+// this body value wins.
+func samplingOptions(opts *domain.ChatOptions) []option.RequestOption {
+	reqOpts := anthropicplugin.SamplingOptions(opts)
+	if reqOpts == nil {
+		return nil
+	}
+	return append(reqOpts, option.WithJSONSet("anthropic_version", legacyVertexAPIVersion))
+}
 
 // NewClient creates a new Vertex AI client for accessing Claude models via Google Cloud
 func NewClient() (ret *Client) {
@@ -53,7 +71,7 @@ func (c *Client) configure() error {
 	projectID := c.ProjectID.Value
 	region := c.Region.Value
 
-	// Initialize Anthropic client for Claude models via Vertex AI using Google ADC
+	// The Anthropic client authenticates with Application Default Credentials.
 	vertexOpt := vertex.WithGoogleAuth(ctx, region, projectID, cloudPlatformScope)
 	client := anthropic.NewClient(vertexOpt)
 	c.client = &client
@@ -61,26 +79,21 @@ func (c *Client) configure() error {
 	return nil
 }
 
-func (c *Client) ListModels(_ context.Context) ([]string, error) {
-	ctx := context.Background()
-
-	// Get ADC credentials for API authentication
+func (c *Client) ListModels(ctx context.Context) ([]string, error) {
 	creds, err := google.FindDefaultCredentials(ctx, cloudPlatformScope)
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("vertexai_failed_google_credentials"), err)
 	}
 	httpClient := oauth2.NewClient(ctx, creds.TokenSource)
 
-	// Query all publishers in parallel for better performance
 	type result struct {
 		models    []string
 		err       error
 		publisher string
 	}
-	// +1 for known Gemini models (no API to list them)
+	// One extra slot for the static Gemini list.
 	results := make(chan result, len(publishers)+1)
 
-	// Query Model Garden API for third-party models
 	for _, pub := range publishers {
 		go func(publisher string) {
 			models, err := listPublisherModels(ctx, httpClient, c.Region.Value, c.ProjectID.Value, publisher)
@@ -88,17 +101,15 @@ func (c *Client) ListModels(_ context.Context) ([]string, error) {
 		}(pub)
 	}
 
-	// Add known Gemini models (Vertex AI doesn't have a list API for Gemini)
 	go func() {
 		results <- result{models: getKnownGeminiModels(), err: nil, publisher: "gemini"}
 	}()
 
-	// Collect results from all sources
 	var allModels []string
 	for range len(publishers) + 1 {
 		r := <-results
 		if r.err != nil {
-			// Log warning but continue - some sources may not be available
+			// One failed source does not stop the listing.
 			debuglog.Debug(debuglog.Basic, "Failed to list %s models: %v\n", r.publisher, r.err)
 			continue
 		}
@@ -109,7 +120,6 @@ func (c *Client) ListModels(_ context.Context) ([]string, error) {
 		return nil, errors.New(i18n.T("vertexai_no_models_found"))
 	}
 
-	// Filter to only conversational models and sort
 	filtered := filterConversationalModels(allModels)
 	if len(filtered) == 0 {
 		return nil, errors.New(i18n.T("vertexai_no_conversational_models"))
@@ -125,7 +135,6 @@ func (c *Client) Send(ctx context.Context, msgs []*chat.ChatCompletionMessage, o
 	return c.sendClaude(ctx, msgs, opts)
 }
 
-// getMaxTokens returns the max output tokens to use for a request
 func getMaxTokens(opts *domain.ChatOptions) int64 {
 	if opts.MaxTokens > 0 {
 		return int64(opts.MaxTokens)
@@ -138,33 +147,22 @@ func (c *Client) sendClaude(ctx context.Context, msgs []*chat.ChatCompletionMess
 		return "", errors.New(i18n.T("vertexai_client_not_initialized"))
 	}
 
-	// Convert chat messages to Anthropic format
 	anthropicMessages := c.toMessages(msgs)
 	if len(anthropicMessages) == 0 {
 		return "", errors.New(i18n.T("vertexai_no_valid_messages"))
 	}
 
-	// Build request params
 	params := anthropic.MessageNewParams{
 		Model:     anthropic.Model(opts.Model),
 		MaxTokens: getMaxTokens(opts),
 		Messages:  anthropicMessages,
 	}
 
-	// Only set one of Temperature or TopP as some models don't allow both
-	// (following anthropic.go pattern)
-	if opts.TopP != domain.DefaultTopP {
-		params.TopP = anthropic.Opt(opts.TopP)
-	} else {
-		params.Temperature = anthropic.Opt(opts.Temperature)
-	}
-
-	response, err := c.client.Messages.New(ctx, params)
+	response, err := c.client.Messages.New(ctx, params, samplingOptions(opts)...)
 	if err != nil {
 		return "", err
 	}
 
-	// Extract text from response
 	var textParts []string
 	for _, block := range response.Content {
 		if block.Type == "text" && block.Text != "" {
@@ -179,50 +177,37 @@ func (c *Client) sendClaude(ctx context.Context, msgs []*chat.ChatCompletionMess
 	return strings.Join(textParts, ""), nil
 }
 
-func (c *Client) SendStream(_ context.Context, msgs []*chat.ChatCompletionMessage, opts *domain.ChatOptions, channel chan domain.StreamUpdate) error {
+func (c *Client) SendStream(ctx context.Context, msgs []*chat.ChatCompletionMessage, opts *domain.ChatOptions, channel chan domain.StreamUpdate) error {
 	if isGeminiModel(opts.Model) {
-		return c.sendStreamGemini(msgs, opts, channel)
+		return c.sendStreamGemini(ctx, msgs, opts, channel)
 	}
-	return c.sendStreamClaude(msgs, opts, channel)
+	return c.sendStreamClaude(ctx, msgs, opts, channel)
 }
 
-func (c *Client) sendStreamClaude(msgs []*chat.ChatCompletionMessage, opts *domain.ChatOptions, channel chan domain.StreamUpdate) error {
+func (c *Client) sendStreamClaude(ctx context.Context, msgs []*chat.ChatCompletionMessage, opts *domain.ChatOptions, channel chan domain.StreamUpdate) error {
 	if c.client == nil {
 		close(channel)
 		return errors.New(i18n.T("vertexai_client_not_initialized"))
 	}
 
 	defer close(channel)
-	ctx := context.Background()
 
-	// Convert chat messages to Anthropic format
 	anthropicMessages := c.toMessages(msgs)
 	if len(anthropicMessages) == 0 {
 		return errors.New(i18n.T("vertexai_no_valid_messages"))
 	}
 
-	// Build request params
 	params := anthropic.MessageNewParams{
 		Model:     anthropic.Model(opts.Model),
 		MaxTokens: getMaxTokens(opts),
 		Messages:  anthropicMessages,
 	}
 
-	// Only set one of Temperature or TopP as some models don't allow both
-	if opts.TopP != domain.DefaultTopP {
-		params.TopP = anthropic.Opt(opts.TopP)
-	} else {
-		params.Temperature = anthropic.Opt(opts.Temperature)
-	}
+	stream := c.client.Messages.NewStreaming(ctx, params, samplingOptions(opts)...)
 
-	// Create streaming request
-	stream := c.client.Messages.NewStreaming(ctx, params)
-
-	// Process stream
 	for stream.Next() {
 		event := stream.Current()
 
-		// Handle Content
 		if event.Delta.Text != "" {
 			channel <- domain.StreamUpdate{
 				Type:    domain.StreamTypeContent,
@@ -230,7 +215,7 @@ func (c *Client) sendStreamClaude(msgs []*chat.ChatCompletionMessage, opts *doma
 			}
 		}
 
-		// Handle Usage
+		// message_start carries usage in Message.Usage. message_delta carries it in Usage.
 		if event.Message.Usage.InputTokens != 0 || event.Message.Usage.OutputTokens != 0 {
 			channel <- domain.StreamUpdate{
 				Type: domain.StreamTypeUsage,
@@ -255,10 +240,8 @@ func (c *Client) sendStreamClaude(msgs []*chat.ChatCompletionMessage, opts *doma
 	return stream.Err()
 }
 
-// Gemini methods using genai SDK with Vertex AI backend
-
-// getGeminiRegion returns the appropriate region for a Gemini model.
-// Preview models are often only available on the global endpoint.
+// getGeminiRegion returns "global" for preview models. Vertex AI serves some
+// preview models only on the global endpoint.
 func (c *Client) getGeminiRegion(model string) string {
 	if strings.Contains(strings.ToLower(model), "preview") {
 		return "global"
@@ -291,8 +274,6 @@ func (c *Client) sendGemini(ctx context.Context, msgs []*chat.ChatCompletionMess
 	return geminicommon.ExtractTextWithCitations(response), nil
 }
 
-// buildGeminiConfig creates the generation config for Gemini models
-// following the gemini.go pattern for feature parity
 func (c *Client) buildGeminiConfig(opts *domain.ChatOptions) *genai.GenerateContentConfig {
 	temperature := float32(opts.Temperature)
 	topP := float32(opts.TopP)
@@ -302,12 +283,10 @@ func (c *Client) buildGeminiConfig(opts *domain.ChatOptions) *genai.GenerateCont
 		MaxOutputTokens: int32(getMaxTokens(opts)),
 	}
 
-	// Add web search support
 	if opts.Search {
 		config.Tools = []*genai.Tool{{GoogleSearch: &genai.GoogleSearch{}}}
 	}
 
-	// Add thinking support
 	if tc := parseGeminiThinking(opts.Thinking); tc != nil {
 		config.ThinkingConfig = tc
 	}
@@ -315,7 +294,6 @@ func (c *Client) buildGeminiConfig(opts *domain.ChatOptions) *genai.GenerateCont
 	return config
 }
 
-// parseGeminiThinking converts thinking level to Gemini thinking config
 func parseGeminiThinking(level domain.ThinkingLevel) *genai.ThinkingConfig {
 	lower := strings.ToLower(strings.TrimSpace(string(level)))
 	switch domain.ThinkingLevel(lower) {
@@ -327,7 +305,6 @@ func parseGeminiThinking(level domain.ThinkingLevel) *genai.ThinkingConfig {
 			return &genai.ThinkingConfig{IncludeThoughts: true, ThinkingBudget: &b}
 		}
 	default:
-		// Try parsing as integer token count
 		var tokens int
 		if _, err := fmt.Sscanf(lower, "%d", &tokens); err == nil && tokens > 0 {
 			t := int32(tokens)
@@ -337,9 +314,8 @@ func parseGeminiThinking(level domain.ThinkingLevel) *genai.ThinkingConfig {
 	return nil
 }
 
-func (c *Client) sendStreamGemini(msgs []*chat.ChatCompletionMessage, opts *domain.ChatOptions, channel chan domain.StreamUpdate) error {
+func (c *Client) sendStreamGemini(ctx context.Context, msgs []*chat.ChatCompletionMessage, opts *domain.ChatOptions, channel chan domain.StreamUpdate) error {
 	defer close(channel)
-	ctx := context.Background()
 
 	client, err := genai.NewClient(ctx, &genai.ClientConfig{
 		Project:  c.ProjectID.Value,
@@ -381,23 +357,23 @@ func (c *Client) sendStreamGemini(msgs []*chat.ChatCompletionMessage, opts *doma
 				Type: domain.StreamTypeUsage,
 				Usage: &domain.UsageMetadata{
 					InputTokens:  int(response.UsageMetadata.PromptTokenCount),
-					OutputTokens: int(response.UsageMetadata.CandidatesTokenCount),
+					OutputTokens: geminicommon.OutputTokenCount(response.UsageMetadata),
 					TotalTokens:  int(response.UsageMetadata.TotalTokenCount),
 				},
 			}
+		}
+
+		if blockedErr := geminicommon.BlockedError(response); blockedErr != nil {
+			return blockedErr
 		}
 	}
 
 	return nil
 }
 
-// Claude message conversion
-
 func (c *Client) toMessages(msgs []*chat.ChatCompletionMessage) []anthropic.MessageParam {
-	// Convert messages to Anthropic format with proper role handling
-	// - System messages become part of the first user message
-	// - Messages must alternate user/assistant
-	// - Skip empty messages
+	// System content goes into the first user message. The code adds filler
+	// messages to keep user and assistant roles alternating.
 
 	var anthropicMessages []anthropic.MessageParam
 	var systemContent string
@@ -407,12 +383,11 @@ func (c *Client) toMessages(msgs []*chat.ChatCompletionMessage) []anthropic.Mess
 
 	for _, msg := range msgs {
 		if strings.TrimSpace(msg.Content) == "" {
-			continue // Skip empty messages
+			continue
 		}
 
 		switch msg.Role {
 		case chat.ChatMessageRoleSystem:
-			// Accumulate system content to prepend to first user message
 			if systemContent != "" {
 				systemContent += "\\n" + msg.Content
 			} else {
@@ -425,31 +400,26 @@ func (c *Client) toMessages(msgs []*chat.ChatCompletionMessage) []anthropic.Mess
 				isFirstUserMessage = false
 			}
 			if lastRoleWasUser {
-				// Enforce alternation: add a minimal assistant message
 				anthropicMessages = append(anthropicMessages, anthropic.NewAssistantMessage(anthropic.NewTextBlock("Okay.")))
 			}
 			anthropicMessages = append(anthropicMessages, anthropic.NewUserMessage(anthropic.NewTextBlock(userContent)))
 			lastRoleWasUser = true
 		case chat.ChatMessageRoleAssistant:
-			// If first message is assistant and we have system content, prepend user message
 			if isFirstUserMessage && systemContent != "" {
 				anthropicMessages = append(anthropicMessages, anthropic.NewUserMessage(anthropic.NewTextBlock(systemContent)))
 				lastRoleWasUser = true
 				isFirstUserMessage = false
 			} else if !lastRoleWasUser && len(anthropicMessages) > 0 {
-				// Enforce alternation: add a minimal user message
 				anthropicMessages = append(anthropicMessages, anthropic.NewUserMessage(anthropic.NewTextBlock("Hi")))
 				lastRoleWasUser = true
 			}
 			anthropicMessages = append(anthropicMessages, anthropic.NewAssistantMessage(anthropic.NewTextBlock(msg.Content)))
 			lastRoleWasUser = false
 		default:
-			// Other roles are ignored for Anthropic's message structure
 			continue
 		}
 	}
 
-	// If only system content was provided, create a user message with it
 	if len(anthropicMessages) == 0 && systemContent != "" {
 		anthropicMessages = append(anthropicMessages, anthropic.NewUserMessage(anthropic.NewTextBlock(systemContent)))
 	}

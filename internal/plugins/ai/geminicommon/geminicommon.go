@@ -1,5 +1,4 @@
-// Package geminicommon provides shared utilities for Gemini API integrations.
-// Used by both the standalone Gemini provider (API key auth) and VertexAI provider (ADC auth).
+// Package geminicommon holds helpers shared by the gemini and vertexai vendors.
 package geminicommon
 
 import (
@@ -31,8 +30,6 @@ func ConvertMessages(msgs []*chat.ChatCompletionMessage) []*genai.Content {
 		case chat.ChatMessageRoleUser:
 			content.Role = "user"
 		case chat.ChatMessageRoleSystem, chat.ChatMessageRoleDeveloper, chat.ChatMessageRoleFunction, chat.ChatMessageRoleTool:
-			// Gemini's API only accepts "user" and "model" roles.
-			// Map all other roles to "user" to preserve instruction context.
 			content.Role = "user"
 		default:
 			content.Role = "user"
@@ -42,14 +39,12 @@ func ConvertMessages(msgs []*chat.ChatCompletionMessage) []*genai.Content {
 			content.Parts = append(content.Parts, &genai.Part{Text: msg.Content})
 		}
 
-		// Handle multi-content messages (images, etc.)
 		for _, part := range msg.MultiContent {
 			switch part.Type {
 			case chat.ChatMessagePartTypeText:
 				content.Parts = append(content.Parts, &genai.Part{Text: part.Text})
 			case chat.ChatMessagePartTypeImageURL:
-				// TODO: Handle image URLs if needed
-				// This would require downloading and converting to inline data
+				// TODO: image parts are dropped. Gemini needs an inline data part built from the URL.
 			}
 		}
 
@@ -59,7 +54,9 @@ func ConvertMessages(msgs []*chat.ChatCompletionMessage) []*genai.Content {
 	return contents
 }
 
-// ExtractText extracts just the text parts from a Gemini response.
+// ExtractText extracts just the text parts from a Gemini response. Thought
+// summaries (parts with Thought set, returned when --thinking asks for them)
+// are model reasoning, not answer text, so they are left out.
 func ExtractText(response *genai.GenerateContentResponse) string {
 	if response == nil {
 		return ""
@@ -71,12 +68,51 @@ func ExtractText(response *genai.GenerateContentResponse) string {
 			continue
 		}
 		for _, part := range candidate.Content.Parts {
-			if part != nil && part.Text != "" {
+			if part != nil && !part.Thought && part.Text != "" {
 				builder.WriteString(part.Text)
 			}
 		}
 	}
 	return builder.String()
+}
+
+// OutputTokenCount returns the tokens the model generated: the visible answer
+// plus the thinking tokens, which Gemini reports separately but bills as output
+// and counts in TotalTokenCount.
+func OutputTokenCount(usage *genai.GenerateContentResponseUsageMetadata) int {
+	return int(usage.CandidatesTokenCount) + int(usage.ThoughtsTokenCount)
+}
+
+// BlockedError returns an error when Gemini refused to answer: the prompt was blocked
+// (no candidates, and the reason is in the prompt feedback), or the answer stopped
+// because of a safety or content filter. Without it such a response looks like an empty
+// answer. It returns nil for an ordinary response, including one cut off by max tokens.
+func BlockedError(response *genai.GenerateContentResponse) error {
+	if response == nil {
+		return nil
+	}
+	if feedback := response.PromptFeedback; feedback != nil && feedback.BlockReason != "" {
+		return reasonError("the prompt was blocked", string(feedback.BlockReason), feedback.BlockReasonMessage)
+	}
+	for _, candidate := range response.Candidates {
+		if candidate == nil {
+			continue
+		}
+		switch candidate.FinishReason {
+		case genai.FinishReasonSafety, genai.FinishReasonRecitation, genai.FinishReasonBlocklist,
+			genai.FinishReasonProhibitedContent, genai.FinishReasonSPII, genai.FinishReasonImageSafety,
+			genai.FinishReasonImageProhibitedContent, genai.FinishReasonImageRecitation:
+			return reasonError("the response was stopped", string(candidate.FinishReason), candidate.FinishMessage)
+		}
+	}
+	return nil
+}
+
+func reasonError(prefix, reason, message string) error {
+	if message != "" {
+		reason += " (" + message + ")"
+	}
+	return fmt.Errorf("%s: %s", prefix, reason)
 }
 
 // ExtractTextWithCitations extracts text content from the response and appends

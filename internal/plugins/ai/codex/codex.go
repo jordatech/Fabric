@@ -19,10 +19,10 @@ import (
 	debuglog "github.com/danielmiessler/fabric/internal/log"
 	plugins "github.com/danielmiessler/fabric/internal/plugins"
 	openaivendor "github.com/danielmiessler/fabric/internal/plugins/ai/openai"
-	openaiapi "github.com/openai/openai-go"
-	"github.com/openai/openai-go/option"
-	"github.com/openai/openai-go/responses"
-	"github.com/openai/openai-go/shared/constant"
+	openaiapi "github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v3/responses"
+	"github.com/openai/openai-go/v3/shared/constant"
 )
 
 const (
@@ -58,6 +58,10 @@ type Client struct {
 	apiHTTPClient  *http.Client
 
 	tokenMu sync.Mutex
+	// TokenPersist writes current tokens after refresh. Nil skips. Error fails the refresh.
+	TokenPersist func() error
+	// WithStoreLock, when set, wraps refresh+persist (reload tokens inside the lock).
+	WithStoreLock func(func() error) error
 }
 
 type modelInfo struct {
@@ -81,11 +85,11 @@ func NewClient() *Client {
 	client.AccountID = client.AddSetting("Account ID", true)
 
 	client.ApiBaseURL = client.AddSetupQuestionWithEnvName("Base URL", false,
-		"Enter your Codex API base URL")
+		i18n.T("codex_api_base_url_question"))
 	client.ApiBaseURL.Value = defaultBaseURL
 
 	client.AuthBaseURL = client.AddSetupQuestionWithEnvName("Auth Base URL", false,
-		"Enter your Codex OAuth base URL")
+		i18n.T("codex_auth_base_url_question"))
 	client.AuthBaseURL.Value = defaultAuthBaseURL
 
 	client.authHTTPClient = &http.Client{Timeout: modelsRequestTimeout}
@@ -99,6 +103,18 @@ func (c *Client) Setup() error {
 	}
 	if err := c.AuthBaseURL.Ask(vendorName); err != nil {
 		return err
+	}
+	// Check the origins before the OAuth flow sends the code and the verifier.
+	if err := c.requireSecureOrigins(); err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(c.RefreshToken.Value) != "" {
+		if err := c.configure(); err == nil {
+			return nil
+		} else {
+			debuglog.Log("Codex configure failed; starting browser login: %v\n", err)
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), oauthTimeout)
@@ -137,6 +153,9 @@ func (c *Client) configure() error {
 	if strings.TrimSpace(c.RefreshToken.Value) == "" {
 		return errors.New(i18n.T("codex_refresh_token_required"))
 	}
+	if err := c.requireSecureOrigins(); err != nil {
+		return err
+	}
 
 	if _, _, err := c.ensureAccessToken(context.Background(), false); err != nil {
 		return err
@@ -153,9 +172,37 @@ func (c *Client) configure() error {
 		option.WithHTTPClient(c.apiHTTPClient),
 	)
 	c.ApiClient = &apiClient
-	debuglog.Debug(debuglog.Detailed, "Codex configure: authenticated account=%s base_url=%s\n", c.AccountID.Value, c.ApiBaseURL.Value)
+	debuglog.Debug(debuglog.Detailed, "Codex configure: authenticated account_present=%t base_url=%s\n", strings.TrimSpace(c.AccountID.Value) != "", c.ApiBaseURL.Value)
 
 	return nil
+}
+
+// requireSecureOrigins refuses plaintext http to a remote auth or API origin.
+// The refresh token goes to the auth origin, the access token to the API origin.
+// The transport reads these settings for each request, so call this check
+// again when they change.
+func (c *Client) requireSecureOrigins() error {
+	for _, baseURL := range []string{c.AuthBaseURL.Value, c.ApiBaseURL.Value} {
+		if err := plugins.RequireSecureBaseURL(baseURL); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// LoadEnvSettings copies non-empty Codex token values from env.
+func (c *Client) LoadEnvSettings(env map[string]string) {
+	apply := func(setting *plugins.Setting) {
+		if setting == nil || setting.EnvVariable == "" {
+			return
+		}
+		if value := strings.TrimSpace(env[setting.EnvVariable]); value != "" {
+			c.setSettingValue(setting, value)
+		}
+	}
+	apply(c.AccessToken)
+	apply(c.RefreshToken)
+	apply(c.AccountID)
 }
 
 // ListModels returns the Codex models available to the configured account.
@@ -282,6 +329,25 @@ func (c *Client) SendStream(
 			}
 		case string(constant.ResponseOutputTextDone("").Default()):
 			continue
+		case string(constant.ResponseCompleted("").Default()):
+			if usage := event.AsResponseCompleted().Response.Usage; usage.TotalTokens > 0 {
+				if err := sendStreamUpdate(ctx, channel, domain.StreamUpdate{
+					Type: domain.StreamTypeUsage,
+					Usage: &domain.UsageMetadata{
+						InputTokens:  int(usage.InputTokens),
+						OutputTokens: int(usage.OutputTokens),
+						TotalTokens:  int(usage.TotalTokens),
+					},
+				}); err != nil {
+					return err
+				}
+			}
+		case string(constant.ResponseFailed("").Default()):
+			e := event.AsResponseFailed().Response.Error
+			if e.Code != "" {
+				return fmt.Errorf("%s (%s)", e.Message, e.Code)
+			}
+			return errors.New(e.Message)
 		}
 	}
 

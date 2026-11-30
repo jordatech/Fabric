@@ -1,8 +1,11 @@
 package ollama
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,7 +20,7 @@ import (
 	"github.com/danielmiessler/fabric/internal/i18n"
 	debuglog "github.com/danielmiessler/fabric/internal/log"
 	"github.com/danielmiessler/fabric/internal/plugins"
-	ollamaapi "github.com/ollama/ollama/api"
+	"github.com/danielmiessler/fabric/internal/util"
 )
 
 const defaultBaseUrl = "http://localhost:11434"
@@ -45,7 +48,6 @@ type Client struct {
 	ApiUrl         *plugins.SetupQuestion
 	ApiKey         *plugins.SetupQuestion
 	apiUrl         *url.URL
-	client         *ollamaapi.Client
 	ApiHttpTimeout *plugins.SetupQuestion
 	httpClient     *http.Client
 }
@@ -62,6 +64,18 @@ func (t *transport_sec) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.underlyingTransport.RoundTrip(req)
 }
 
+// imageFetchTimeout is the time limit for one image fetch. It includes
+// the dial and the redirects.
+const imageFetchTimeout = 30 * time.Second
+
+// maxImageSize is the maximum size of an image that loadImageBytes reads.
+const maxImageSize = 20 << 20
+
+// imageDialControl checks the IP address of each connection that
+// loadImageBytes makes. A test replaces it to connect to an httptest
+// server.
+var imageDialControl = util.DenyNonPublicAddress
+
 // IsConfigured returns true only if OLLAMA_API_URL environment variable is explicitly set
 func (o *Client) IsConfigured() bool {
 	return os.Getenv("OLLAMA_API_URL") != ""
@@ -73,7 +87,7 @@ func (o *Client) configure() (err error) {
 		return
 	}
 
-	timeout := 20 * time.Minute // Default timeout
+	timeout := 20 * time.Minute
 
 	if o.ApiHttpTimeout != nil {
 		parsed, err := time.ParseDuration(o.ApiHttpTimeout.Value)
@@ -85,34 +99,135 @@ func (o *Client) configure() (err error) {
 	}
 
 	o.httpClient = &http.Client{Timeout: timeout, Transport: &transport_sec{underlyingTransport: http.DefaultTransport, ApiKey: o.ApiKey}}
-	o.client = ollamaapi.NewClient(o.apiUrl, o.httpClient)
 
 	return
 }
 
-func (o *Client) ListModels(_ context.Context) (ret []string, err error) {
-	ctx := context.Background()
+// The types below are the parts of the Ollama API that Fabric uses. Fabric
+// does not import github.com/ollama/ollama/api, because govulncheck reports
+// all Ollama server advisories against each package of that module.
+type ollamaMessage struct {
+	Role    string   `json:"role"`
+	Content string   `json:"content"`
+	Images  [][]byte `json:"images,omitempty"`
+}
 
-	var listResp *ollamaapi.ListResponse
-	if listResp, err = o.client.List(ctx); err != nil {
+type ollamaChatRequest struct {
+	Model    string          `json:"model"`
+	Messages []ollamaMessage `json:"messages"`
+	Stream   *bool           `json:"stream,omitempty"`
+	Options  map[string]any  `json:"options,omitempty"`
+	Think    *bool           `json:"think,omitempty"`
+}
+
+type ollamaChatResponse struct {
+	Message         ollamaMessage `json:"message"`
+	Done            bool          `json:"done"`
+	PromptEvalCount int           `json:"prompt_eval_count"`
+	EvalCount       int           `json:"eval_count"`
+	Error           string        `json:"error"`
+}
+
+// maxResponseLineSize is the maximum size of one JSON line from the Ollama server.
+const maxResponseLineSize = 8 << 20
+
+// StatusError is an error status from the Ollama server.
+type StatusError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("ollama: status %d: %s", e.StatusCode, e.Message)
+}
+
+// do sends a request to path on the Ollama server. It returns a
+// *StatusError when the status is 400 or more.
+func (o *Client) do(ctx context.Context, method, path string, data any) (resp *http.Response, err error) {
+	var body io.Reader
+	if data != nil {
+		var b []byte
+		if b, err = json.Marshal(data); err != nil {
+			return
+		}
+		body = bytes.NewReader(b)
+	}
+	var req *http.Request
+	if req, err = http.NewRequestWithContext(ctx, method, o.apiUrl.JoinPath(path).String(), body); err != nil {
 		return
 	}
+	req.Header.Set("Content-Type", "application/json")
+	if resp, err = o.httpClient.Do(req); err != nil {
+		return
+	}
+	if resp.StatusCode >= http.StatusBadRequest {
+		defer resp.Body.Close()
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		var errBody struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(msg, &errBody) == nil && errBody.Error != "" {
+			msg = []byte(errBody.Error)
+		}
+		return nil, &StatusError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(msg))}
+	}
+	return
+}
 
-	for _, mod := range listResp.Models {
+// chat sends req to /api/chat and calls fn for each JSON line of the
+// response. A response with stream off has one line.
+func (o *Client) chat(ctx context.Context, req *ollamaChatRequest, fn func(ollamaChatResponse)) (err error) {
+	var resp *http.Response
+	if resp, err = o.do(ctx, http.MethodPost, "api/chat", req); err != nil {
+		return
+	}
+	defer resp.Body.Close()
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(nil, maxResponseLineSize)
+	for scanner.Scan() {
+		var line ollamaChatResponse
+		if err = json.Unmarshal(scanner.Bytes(), &line); err != nil {
+			return
+		}
+		if line.Error != "" {
+			return errors.New(line.Error)
+		}
+		fn(line)
+	}
+	return scanner.Err()
+}
+
+func (o *Client) ListModels(ctx context.Context) (ret []string, err error) {
+	var resp *http.Response
+	if resp, err = o.do(ctx, http.MethodGet, "api/tags", nil); err != nil {
+		return
+	}
+	defer resp.Body.Close()
+
+	var list struct {
+		Models []struct {
+			Model string `json:"model"`
+		} `json:"models"`
+	}
+	if err = json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		return
+	}
+	for _, mod := range list.Models {
 		ret = append(ret, mod.Model)
 	}
 	return
 }
 
-func (o *Client) SendStream(_ context.Context, msgs []*chat.ChatCompletionMessage, opts *domain.ChatOptions, channel chan domain.StreamUpdate) (err error) {
-	ctx := context.Background()
+func (o *Client) SendStream(ctx context.Context, msgs []*chat.ChatCompletionMessage, opts *domain.ChatOptions, channel chan domain.StreamUpdate) (err error) {
+	defer close(channel)
 
-	var req ollamaapi.ChatRequest
+	var req ollamaChatRequest
 	if req, err = o.createChatRequest(ctx, msgs, opts); err != nil {
 		return
 	}
 
-	respFunc := func(resp ollamaapi.ChatResponse) (streamErr error) {
+	respFunc := func(resp ollamaChatResponse) {
 		channel <- domain.StreamUpdate{
 			Type:    domain.StreamTypeContent,
 			Content: resp.Message.Content,
@@ -128,47 +243,36 @@ func (o *Client) SendStream(_ context.Context, msgs []*chat.ChatCompletionMessag
 				},
 			}
 		}
-		return
 	}
 
-	if err = o.client.Chat(ctx, &req, respFunc); err != nil {
-		return
-	}
-
-	close(channel)
-	return
+	return o.chat(ctx, &req, respFunc)
 }
 
 func (o *Client) Send(ctx context.Context, msgs []*chat.ChatCompletionMessage, opts *domain.ChatOptions) (ret string, err error) {
 	bf := false
 
-	var req ollamaapi.ChatRequest
+	var req ollamaChatRequest
 	if req, err = o.createChatRequest(ctx, msgs, opts); err != nil {
 		return
 	}
 	req.Stream = &bf
 
-	respFunc := func(resp ollamaapi.ChatResponse) (streamErr error) {
-		ret = resp.Message.Content
-		return
-	}
-
-	if err = o.client.Chat(ctx, &req, respFunc); err != nil {
+	if err = o.chat(ctx, &req, func(resp ollamaChatResponse) { ret = resp.Message.Content }); err != nil {
 		debuglog.Debug(debuglog.Basic, "%s\n", fmt.Sprintf(i18n.T("ollama_chat_request_failed"), err))
 	}
 	return
 }
 
-func (o *Client) createChatRequest(ctx context.Context, msgs []*chat.ChatCompletionMessage, opts *domain.ChatOptions) (ret ollamaapi.ChatRequest, err error) {
-	// Some models (e.g. qwen3-coder, deepseek) return empty responses when
-	// the only message has role=system. Convert to role=user in that case.
+func (o *Client) createChatRequest(ctx context.Context, msgs []*chat.ChatCompletionMessage, opts *domain.ChatOptions) (ret ollamaChatRequest, err error) {
+	// Some models, for example qwen3-coder and deepseek, return an empty response
+	// when the only message is a system message. Send it as a user message instead.
 	if len(msgs) == 1 && msgs[0].Role == chat.ChatMessageRoleSystem {
 		copy := *msgs[0]
 		copy.Role = chat.ChatMessageRoleUser
 		msgs = []*chat.ChatCompletionMessage{&copy}
 	}
 
-	messages := make([]ollamaapi.Message, len(msgs))
+	messages := make([]ollamaMessage, len(msgs))
 	for i, message := range msgs {
 		if messages[i], err = o.convertMessage(ctx, message); err != nil {
 			return
@@ -186,31 +290,29 @@ func (o *Client) createChatRequest(ctx context.Context, msgs []*chat.ChatComplet
 		options["num_ctx"] = opts.ModelContextLength
 	}
 
-	ret = ollamaapi.ChatRequest{
+	ret = ollamaChatRequest{
 		Model:    opts.Model,
 		Messages: messages,
 		Options:  options,
 	}
 
-	// Map Fabric's ThinkingLevel to Ollama's Think field
 	switch opts.Thinking {
 	case domain.ThinkingOff:
-		ret.Think = &ollamaapi.ThinkValue{Value: false}
+		ret.Think = new(false)
 	case domain.ThinkingLow, domain.ThinkingMedium, domain.ThinkingHigh:
-		ret.Think = &ollamaapi.ThinkValue{Value: true}
+		ret.Think = new(true)
 	}
 
 	return
 }
 
-func (o *Client) convertMessage(ctx context.Context, message *chat.ChatCompletionMessage) (ret ollamaapi.Message, err error) {
-	ret = ollamaapi.Message{Role: message.Role, Content: message.Content}
+func (o *Client) convertMessage(ctx context.Context, message *chat.ChatCompletionMessage) (ret ollamaMessage, err error) {
+	ret = ollamaMessage{Role: message.Role, Content: message.Content}
 
 	if len(message.MultiContent) == 0 {
 		return
 	}
 
-	// Pre-allocate with capacity hint
 	textParts := make([]string, 0, len(message.MultiContent))
 	if strings.TrimSpace(ret.Content) != "" {
 		textParts = append(textParts, strings.TrimSpace(ret.Content))
@@ -223,7 +325,6 @@ func (o *Client) convertMessage(ctx context.Context, message *chat.ChatCompletio
 				textParts = append(textParts, trimmed)
 			}
 		case chat.ChatMessagePartTypeImageURL:
-			// Nil guard
 			if part.ImageURL == nil || part.ImageURL.URL == "" {
 				continue
 			}
@@ -231,7 +332,7 @@ func (o *Client) convertMessage(ctx context.Context, message *chat.ChatCompletio
 			if img, err = o.loadImageBytes(ctx, part.ImageURL.URL); err != nil {
 				return
 			}
-			ret.Images = append(ret.Images, ollamaapi.ImageData(img))
+			ret.Images = append(ret.Images, img)
 		}
 	}
 
@@ -240,7 +341,6 @@ func (o *Client) convertMessage(ctx context.Context, message *chat.ChatCompletio
 }
 
 func (o *Client) loadImageBytes(ctx context.Context, imageURL string) (ret []byte, err error) {
-	// Handle data URLs (base64 encoded)
 	if strings.HasPrefix(imageURL, "data:") {
 		parts := strings.SplitN(imageURL, ",", 2)
 		if len(parts) != 2 {
@@ -253,14 +353,16 @@ func (o *Client) loadImageBytes(ctx context.Context, imageURL string) (ret []byt
 		return
 	}
 
-	// Handle HTTP URLs with context
 	var req *http.Request
 	if req, err = http.NewRequestWithContext(ctx, http.MethodGet, imageURL, nil); err != nil {
 		return
 	}
 
+	// The image URL comes from the session content. Thus use a client that
+	// connects only to public addresses. This client does not use
+	// transport_sec, thus the Ollama API key does not go to the image host.
 	var resp *http.Response
-	if resp, err = o.httpClient.Do(req); err != nil {
+	if resp, err = util.NewPublicHTTPClient(imageFetchTimeout, imageDialControl).Do(req); err != nil {
 		return
 	}
 	defer resp.Body.Close()
@@ -270,7 +372,13 @@ func (o *Client) loadImageBytes(ctx context.Context, imageURL string) (ret []byt
 		return
 	}
 
-	ret, err = io.ReadAll(resp.Body)
+	if ret, err = io.ReadAll(io.LimitReader(resp.Body, maxImageSize+1)); err != nil {
+		return
+	}
+	if len(ret) > maxImageSize {
+		ret = nil
+		err = fmt.Errorf(i18n.T("ollama_image_too_large"), imageURL, maxImageSize)
+	}
 	return
 }
 

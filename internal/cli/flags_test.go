@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -24,10 +25,22 @@ func TestInit(t *testing.T) {
 	assert.Equal(t, expectedFlags.Copy, flags.Copy)
 }
 
+func TestInitPatternFromBinaryName(t *testing.T) {
+	oldArgs := os.Args
+	defer func() { os.Args = oldArgs }()
+
+	for argv0, want := range map[string]string{"fabric-ai": "", "summarize.exe": "summarize"} {
+		os.Args = []string{argv0}
+		flags, err := Init()
+		assert.NoError(t, err)
+		assert.Equal(t, want, flags.Pattern, argv0)
+		assert.Equal(t, want != "", flags.patternFromBinary, argv0)
+	}
+}
+
 func TestReadStdin(t *testing.T) {
 	input := "test input"
 	stdin := io.NopCloser(strings.NewReader(input))
-	// No need to cast stdin to *os.File, pass it as io.ReadCloser directly
 	content, err := ReadStdin(stdin)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -74,6 +87,11 @@ func TestBuildChatOptions(t *testing.T) {
 	assert.Equal(t, expectedOptions, options)
 }
 
+func TestIsChatRequestWithPrintPrompt(t *testing.T) {
+	flags := &Flags{PrintPrompt: true}
+	assert.True(t, flags.IsChatRequest())
+}
+
 func TestBuildChatOptionsDefaultSeed(t *testing.T) {
 	flags := &Flags{
 		Temperature:      0.8,
@@ -113,8 +131,19 @@ func TestBuildChatOptionsSuppressThink(t *testing.T) {
 	assert.Equal(t, "[[/t]]", options.ThinkEndTag)
 }
 
+func TestBuildChatOptionsExtractBuffersStream(t *testing.T) {
+	for _, flags := range []*Flags{{Extract: true}, {ExtractLast: true}} {
+		options, err := flags.BuildChatOptions()
+		assert.NoError(t, err)
+		assert.True(t, options.BufferStream)
+	}
+
+	options, err := (&Flags{}).BuildChatOptions()
+	assert.NoError(t, err)
+	assert.False(t, options.BufferStream)
+}
+
 func TestInitWithYAMLConfig(t *testing.T) {
-	// Create a temporary YAML config file
 	configContent := `
 temperature: 0.9
 model: gpt-4
@@ -134,7 +163,6 @@ stream: true
 		t.Fatal(err)
 	}
 
-	// Test 1: Basic YAML loading
 	t.Run("Load YAML config", func(t *testing.T) {
 		oldArgs := os.Args
 		defer func() { os.Args = oldArgs }()
@@ -148,7 +176,6 @@ stream: true
 		assert.True(t, flags.Stream)
 	})
 
-	// Test 2: CLI overrides YAML
 	t.Run("CLI overrides YAML", func(t *testing.T) {
 		oldArgs := os.Args
 		defer func() { os.Args = oldArgs }()
@@ -162,7 +189,51 @@ stream: true
 		assert.True(t, flags.Stream)              // unchanged from YAML
 	})
 
-	// Test 3: Invalid YAML config
+	t.Run("CLI overrides YAML in any flag syntax", func(t *testing.T) {
+		oldArgs := os.Args
+		defer func() { os.Args = oldArgs }()
+
+		cliArgs := [][]string{
+			{"--temperature=0.2", "--pattern=summarize"},
+			{"-t0.2", "-sp", "summarize"},
+		}
+		if runtime.GOOS == "windows" {
+			cliArgs = append(cliArgs,
+				[]string{"/t", "0.2", "/p", "summarize"},
+				[]string{"/temperature:0.2", "/pattern:summarize"},
+			)
+		}
+		for _, args := range cliArgs {
+			os.Args = append([]string{"cmd", "--config", tmpfile.Name()}, args...)
+
+			flags, err := Init()
+			if assert.NoError(t, err, args) {
+				assert.Equal(t, 0.2, flags.Temperature, args)
+				assert.Equal(t, "summarize", flags.Pattern, args)
+			}
+		}
+	})
+
+	t.Run("Options missing from YAML keep their defaults", func(t *testing.T) {
+		partialConfig := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(partialConfig, []byte("model: gpt-4\ntemperature: 0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		oldArgs := os.Args
+		defer func() { os.Args = oldArgs }()
+		os.Args = []string{"cmd", "--config", partialConfig}
+
+		flags, err := Init()
+		assert.NoError(t, err)
+		assert.Equal(t, "gpt-4", flags.Model)
+		assert.Equal(t, 0.0, flags.Temperature) // set to 0 in YAML
+		assert.Equal(t, domain.DefaultTopP, flags.TopP)
+		assert.Equal(t, "Kore", flags.Voice)
+		assert.Equal(t, "<think>", flags.ThinkStartTag)
+		assert.Equal(t, "</think>", flags.ThinkEndTag)
+	})
+
 	t.Run("Invalid YAML config", func(t *testing.T) {
 		badConfig := `
 temperature: "not a float"
@@ -199,7 +270,7 @@ func TestValidateImageFile(t *testing.T) {
 	t.Run("Valid extensions should pass", func(t *testing.T) {
 		validExtensions := []string{".png", ".jpeg", ".jpg", ".webp"}
 		for _, ext := range validExtensions {
-			filename := "/tmp/test" + ext
+			filename := filepath.Join(t.TempDir(), "test"+ext)
 			err := validateImageFile(filename)
 			assert.NoError(t, err, "Extension %s should be valid", ext)
 		}
@@ -208,7 +279,7 @@ func TestValidateImageFile(t *testing.T) {
 	t.Run("Invalid extensions should fail", func(t *testing.T) {
 		invalidExtensions := []string{".gif", ".bmp", ".tiff", ".svg", ".txt", ""}
 		for _, ext := range invalidExtensions {
-			filename := "/tmp/test" + ext
+			filename := filepath.Join(t.TempDir(), "test"+ext)
 			err := validateImageFile(filename)
 			assert.Error(t, err, "Extension %s should be invalid", ext)
 			assert.Contains(t, err.Error(), "invalid image file extension")
@@ -216,13 +287,11 @@ func TestValidateImageFile(t *testing.T) {
 	})
 
 	t.Run("Existing file should fail", func(t *testing.T) {
-		// Create a temporary file
 		tempFile, err := os.CreateTemp("", "test*.png")
 		assert.NoError(t, err)
 		defer os.Remove(tempFile.Name())
 		tempFile.Close()
 
-		// Validation should fail because file exists
 		err = validateImageFile(tempFile.Name())
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "image file already exists")
@@ -230,7 +299,7 @@ func TestValidateImageFile(t *testing.T) {
 
 	t.Run("Non-existing file with valid extension should pass", func(t *testing.T) {
 		nonExistentFile := filepath.Join(os.TempDir(), "non_existent_file.png")
-		// Make sure the file doesn't exist
+		// Remove a leftover from an earlier run.
 		os.Remove(nonExistentFile)
 
 		err := validateImageFile(nonExistentFile)
@@ -239,19 +308,20 @@ func TestValidateImageFile(t *testing.T) {
 }
 
 func TestBuildChatOptionsWithImageFileValidation(t *testing.T) {
+	dir := t.TempDir()
 	t.Run("Valid image file should pass", func(t *testing.T) {
 		flags := &Flags{
-			ImageFile: "/tmp/output.png",
+			ImageFile: filepath.Join(dir, "output.png"),
 		}
 
 		options, err := flags.BuildChatOptions()
 		assert.NoError(t, err)
-		assert.Equal(t, "/tmp/output.png", options.ImageFile)
+		assert.Equal(t, filepath.Join(dir, "output.png"), options.ImageFile)
 	})
 
 	t.Run("Invalid extension should fail", func(t *testing.T) {
 		flags := &Flags{
-			ImageFile: "/tmp/output.gif",
+			ImageFile: filepath.Join(dir, "output.gif"),
 		}
 
 		options, err := flags.BuildChatOptions()
@@ -261,7 +331,6 @@ func TestBuildChatOptionsWithImageFileValidation(t *testing.T) {
 	})
 
 	t.Run("Existing file should fail", func(t *testing.T) {
-		// Create a temporary file
 		tempFile, err := os.CreateTemp("", "existing*.png")
 		assert.NoError(t, err)
 		defer os.Remove(tempFile.Name())
@@ -285,7 +354,6 @@ func TestValidateImageParameters(t *testing.T) {
 	})
 
 	t.Run("Image parameters without image file should fail", func(t *testing.T) {
-		// Test each parameter individually
 		err := validateImageParameters("", "1024x1024", "", "", 0)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "image parameters")
@@ -303,22 +371,22 @@ func TestValidateImageParameters(t *testing.T) {
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "image parameters")
 
-		// Test multiple parameters
 		err = validateImageParameters("", "1024x1024", "high", "transparent", 50)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "image parameters")
 	})
 
+	dir := t.TempDir()
 	t.Run("Valid size values should pass", func(t *testing.T) {
 		validSizes := []string{"1024x1024", "1536x1024", "1024x1536", "auto"}
 		for _, size := range validSizes {
-			err := validateImageParameters("/tmp/test.png", size, "", "", 0)
+			err := validateImageParameters(filepath.Join(dir, "test.png"), size, "", "", 0)
 			assert.NoError(t, err, "Size %s should be valid", size)
 		}
 	})
 
 	t.Run("Invalid size should fail", func(t *testing.T) {
-		err := validateImageParameters("/tmp/test.png", "invalid", "", "", 0)
+		err := validateImageParameters(filepath.Join(dir, "test.png"), "invalid", "", "", 0)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid image size")
 	})
@@ -326,13 +394,13 @@ func TestValidateImageParameters(t *testing.T) {
 	t.Run("Valid quality values should pass", func(t *testing.T) {
 		validQualities := []string{"low", "medium", "high", "auto"}
 		for _, quality := range validQualities {
-			err := validateImageParameters("/tmp/test.png", "", quality, "", 0)
+			err := validateImageParameters(filepath.Join(dir, "test.png"), "", quality, "", 0)
 			assert.NoError(t, err, "Quality %s should be valid", quality)
 		}
 	})
 
 	t.Run("Invalid quality should fail", func(t *testing.T) {
-		err := validateImageParameters("/tmp/test.png", "", "invalid", "", 0)
+		err := validateImageParameters(filepath.Join(dir, "test.png"), "", "invalid", "", 0)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid image quality")
 	})
@@ -340,64 +408,65 @@ func TestValidateImageParameters(t *testing.T) {
 	t.Run("Valid background values should pass", func(t *testing.T) {
 		validBackgrounds := []string{"opaque", "transparent"}
 		for _, background := range validBackgrounds {
-			err := validateImageParameters("/tmp/test.png", "", "", background, 0)
+			err := validateImageParameters(filepath.Join(dir, "test.png"), "", "", background, 0)
 			assert.NoError(t, err, "Background %s should be valid", background)
 		}
 	})
 
 	t.Run("Invalid background should fail", func(t *testing.T) {
-		err := validateImageParameters("/tmp/test.png", "", "", "invalid", 0)
+		err := validateImageParameters(filepath.Join(dir, "test.png"), "", "", "invalid", 0)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid image background")
 	})
 
 	t.Run("Compression for JPEG should pass", func(t *testing.T) {
-		err := validateImageParameters("/tmp/test.jpg", "", "", "", 75)
+		err := validateImageParameters(filepath.Join(dir, "test.jpg"), "", "", "", 75)
 		assert.NoError(t, err)
 	})
 
 	t.Run("Compression for WebP should pass", func(t *testing.T) {
-		err := validateImageParameters("/tmp/test.webp", "", "", "", 50)
+		err := validateImageParameters(filepath.Join(dir, "test.webp"), "", "", "", 50)
 		assert.NoError(t, err)
 	})
 
 	t.Run("Compression for PNG should fail", func(t *testing.T) {
-		err := validateImageParameters("/tmp/test.png", "", "", "", 75)
+		err := validateImageParameters(filepath.Join(dir, "test.png"), "", "", "", 75)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "image compression can only be used with JPEG and WebP formats")
 	})
 
 	t.Run("Invalid compression range should fail", func(t *testing.T) {
-		err := validateImageParameters("/tmp/test.jpg", "", "", "", 150)
+		err := validateImageParameters(filepath.Join(dir, "test.jpg"), "", "", "", 150)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "image compression must be between 0 and 100")
 
-		err = validateImageParameters("/tmp/test.jpg", "", "", "", -10)
+		err = validateImageParameters(filepath.Join(dir, "test.jpg"), "", "", "", -10)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "image compression must be between 0 and 100")
 	})
 
 	t.Run("Transparent background for PNG should pass", func(t *testing.T) {
-		err := validateImageParameters("/tmp/test.png", "", "", "transparent", 0)
+		err := validateImageParameters(filepath.Join(dir, "test.png"), "", "", "transparent", 0)
 		assert.NoError(t, err)
 	})
 
 	t.Run("Transparent background for WebP should pass", func(t *testing.T) {
-		err := validateImageParameters("/tmp/test.webp", "", "", "transparent", 0)
+		err := validateImageParameters(filepath.Join(dir, "test.webp"), "", "", "transparent", 0)
 		assert.NoError(t, err)
 	})
 
 	t.Run("Transparent background for JPEG should fail", func(t *testing.T) {
-		err := validateImageParameters("/tmp/test.jpg", "", "", "transparent", 0)
+		err := validateImageParameters(filepath.Join(dir, "test.jpg"), "", "", "transparent", 0)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "transparent background can only be used with PNG and WebP formats")
 	})
 }
 
 func TestBuildChatOptionsWithImageParameters(t *testing.T) {
+	dir := t.TempDir()
 	t.Run("Valid image parameters should pass", func(t *testing.T) {
 		flags := &Flags{
-			ImageFile:        "/tmp/test.png",
+			ImageFile:        filepath.Join(dir, "test.png"),
 			ImageSize:        "1024x1024",
 			ImageQuality:     "high",
 			ImageBackground:  "transparent",
@@ -407,7 +476,7 @@ func TestBuildChatOptionsWithImageParameters(t *testing.T) {
 		options, err := flags.BuildChatOptions()
 		assert.NoError(t, err)
 		assert.NotNil(t, options)
-		assert.Equal(t, "/tmp/test.png", options.ImageFile)
+		assert.Equal(t, filepath.Join(dir, "test.png"), options.ImageFile)
 		assert.Equal(t, "1024x1024", options.ImageSize)
 		assert.Equal(t, "high", options.ImageQuality)
 		assert.Equal(t, "transparent", options.ImageBackground)
@@ -416,7 +485,7 @@ func TestBuildChatOptionsWithImageParameters(t *testing.T) {
 
 	t.Run("Invalid image parameters should fail", func(t *testing.T) {
 		flags := &Flags{
-			ImageFile:       "/tmp/test.png",
+			ImageFile:       filepath.Join(dir, "test.png"),
 			ImageSize:       "invalid",
 			ImageQuality:    "high",
 			ImageBackground: "transparent",
@@ -430,7 +499,7 @@ func TestBuildChatOptionsWithImageParameters(t *testing.T) {
 
 	t.Run("JPEG with compression should pass", func(t *testing.T) {
 		flags := &Flags{
-			ImageFile:        "/tmp/test.jpg",
+			ImageFile:        filepath.Join(dir, "test.jpg"),
 			ImageSize:        "1536x1024",
 			ImageQuality:     "medium",
 			ImageBackground:  "opaque",
@@ -445,7 +514,7 @@ func TestBuildChatOptionsWithImageParameters(t *testing.T) {
 
 	t.Run("Image parameters without image file should fail in BuildChatOptions", func(t *testing.T) {
 		flags := &Flags{
-			ImageSize: "1024x1024", // Image parameter without ImageFile
+			ImageSize: "1024x1024",
 		}
 
 		options, err := flags.BuildChatOptions()
@@ -454,31 +523,4 @@ func TestBuildChatOptionsWithImageParameters(t *testing.T) {
 		assert.Contains(t, err.Error(), "image parameters")
 		assert.Contains(t, err.Error(), "can only be used with --image-file")
 	})
-}
-
-func TestExtractFlag(t *testing.T) {
-	tests := []struct {
-		name     string
-		arg      string
-		expected string
-	}{
-		// Unix-style flags
-		{"long flag", "--help", "help"},
-		{"long flag with value", "--pattern=analyze", "pattern"},
-		{"short flag", "-h", "h"},
-		{"short flag with value", "-p=test", "p"},
-		{"single dash", "-", ""},
-		{"double dash only", "--", ""},
-
-		// Non-flags
-		{"regular arg", "analyze", ""},
-		{"path arg", "./file.txt", ""},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := extractFlag(tt.arg)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
 }

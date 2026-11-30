@@ -1,14 +1,22 @@
 package vertexai
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/anthropics/anthropic-sdk-go/v2/option"
+	"github.com/anthropics/anthropic-sdk-go/v2/vertex"
+	"github.com/danielmiessler/fabric/internal/chat"
 	"github.com/danielmiessler/fabric/internal/domain"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google"
 )
 
 func TestExtractModelName(t *testing.T) {
@@ -63,7 +71,7 @@ func TestSortModels(t *testing.T) {
 
 	result := sortModels(input)
 
-	// Verify order: Gemini first, then Claude, then others (alphabetically within each group)
+	// Gemini, then Claude, then others. Alphabetical within a group.
 	expected := []string{
 		"gemini-2.0-flash",
 		"gemini-pro",
@@ -96,7 +104,6 @@ func TestModelPriority(t *testing.T) {
 }
 
 func TestListPublisherModels_Success(t *testing.T) {
-	// Create mock server
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, http.MethodGet, r.Method)
 		assert.Contains(t, r.URL.Path, "/v1/publishers/google/models")
@@ -112,8 +119,7 @@ func TestListPublisherModels_Success(t *testing.T) {
 	}))
 	defer server.Close()
 
-	// Note: This test would need to mock the actual API endpoint
-	// For now, we just verify the mock server works
+	// This test does not call listPublisherModels. It only checks the mock server.
 	resp, err := http.Get(server.URL + "/v1/publishers/google/models")
 	require.NoError(t, err)
 	defer resp.Body.Close()
@@ -154,7 +160,6 @@ func TestListPublisherModels_Pagination(t *testing.T) {
 	}))
 	defer server.Close()
 
-	// Verify the server handles pagination correctly
 	resp, err := http.Get(server.URL + "/page1")
 	require.NoError(t, err)
 	resp.Body.Close()
@@ -191,7 +196,6 @@ func TestNewClient(t *testing.T) {
 }
 
 func TestPublishersListComplete(t *testing.T) {
-	// Verify supported publishers are in the list
 	expectedPublishers := []string{"google", "anthropic"}
 
 	assert.Equal(t, expectedPublishers, publishers)
@@ -202,7 +206,6 @@ func TestIsConversationalModel(t *testing.T) {
 		model    string
 		expected bool
 	}{
-		// Conversational models (should return true)
 		{"gemini-2.0-flash", true},
 		{"gemini-2.5-pro", true},
 		{"claude-sonnet-4-5", true},
@@ -211,7 +214,6 @@ func TestIsConversationalModel(t *testing.T) {
 		{"llama-3.1-405b", true},
 		{"mistral-large", true},
 
-		// Non-conversational models (should return false)
 		{"imagen-3.0-capability-002", false},
 		{"imagen-4.0-fast-generate-001", false},
 		{"imagegeneration", false},
@@ -439,4 +441,90 @@ func TestBuildGeminiConfig(t *testing.T) {
 		assert.NotNil(t, config.ThinkingConfig)
 		assert.True(t, config.ThinkingConfig.IncludeThoughts)
 	})
+}
+
+// Cancelling the caller's context must abort an in-flight Claude stream
+// instead of letting it run to server completion.
+func TestSendStreamClaudeHonorsContextCancellation(t *testing.T) {
+	const totalFrames = 40
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-test\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n"))
+		_, _ = w.Write([]byte("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"))
+		w.(http.Flusher).Flush()
+		for range totalFrames {
+			if r.Context().Err() != nil {
+				return
+			}
+			_, _ = w.Write([]byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"chunk \"}}\n\n"))
+			w.(http.Flusher).Flush()
+			time.Sleep(25 * time.Millisecond)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	anthropicClient := anthropic.NewClient(option.WithBaseURL(server.URL), option.WithAPIKey("test-key"), option.WithMaxRetries(0))
+	client := &Client{client: &anthropicClient}
+
+	channel := make(chan domain.StreamUpdate)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- client.SendStream(ctx, []*chat.ChatCompletionMessage{{Role: chat.ChatMessageRoleUser, Content: "hello"}}, &domain.ChatOptions{Model: "claude-test"}, channel)
+	}()
+
+	// Consume the first content update, then cancel mid-stream.
+	for update := range channel {
+		if update.Type == domain.StreamTypeContent {
+			break
+		}
+	}
+	cancel()
+
+	// Drain the remaining updates so SendStream can return.
+	for range channel {
+	}
+
+	require.ErrorIs(t, <-errCh, context.Canceled)
+}
+
+// Vertex AI reads the API version from the body. A model that takes sampling
+// values must get the Vertex AI name of the legacy version there, not the
+// first-party name from the header. Other models get the SDK's current version.
+func TestSendClaudeSamplingUsesLegacyVertexVersion(t *testing.T) {
+	var body map[string]any
+	var header []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		header = r.Header.Values("anthropic-version")
+		body = nil // Decode into a non-nil map keeps the keys of the last request.
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`))
+	}))
+	t.Cleanup(server.Close)
+
+	creds := &google.Credentials{TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "fake"})}
+	anthropicClient := anthropic.NewClient(
+		option.WithoutEnvironmentDefaults(),
+		vertex.WithCredentials(context.Background(), "us-central1", "test-project", creds),
+		option.WithBaseURL(server.URL),
+		option.WithMaxRetries(0),
+	)
+	client := &Client{client: &anthropicClient}
+	msgs := []*chat.ChatCompletionMessage{{Role: chat.ChatMessageRoleUser, Content: "hi"}}
+
+	_, err := client.sendClaude(context.Background(), msgs, &domain.ChatOptions{Model: "claude-sonnet-4-6@20260101", Temperature: 0.3, TopP: domain.DefaultTopP})
+	require.NoError(t, err)
+	assert.Empty(t, header)
+	assert.Equal(t, legacyVertexAPIVersion, body["anthropic_version"])
+	assert.Equal(t, 0.3, body["temperature"])
+
+	_, err = client.sendClaude(context.Background(), msgs, &domain.ChatOptions{Model: "claude-opus-5-5", Temperature: 0.3, TopP: 0.5})
+	require.NoError(t, err)
+	assert.Equal(t, "2026-10-21", body["anthropic_version"])
+	assert.NotContains(t, body, "temperature")
+	assert.NotContains(t, body, "top_p")
 }

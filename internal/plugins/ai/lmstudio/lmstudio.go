@@ -52,10 +52,10 @@ func (c *Client) configure() error {
 }
 
 // ListModels returns a list of available models.
-func (c *Client) ListModels(_ context.Context) ([]string, error) {
+func (c *Client) ListModels(ctx context.Context) ([]string, error) {
 	url := fmt.Sprintf("%s/models", c.ApiUrl.Value)
 
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("lmstudio_failed_create_request"), err)
 	}
@@ -89,13 +89,15 @@ func (c *Client) ListModels(_ context.Context) ([]string, error) {
 	return models, nil
 }
 
-func (c *Client) SendStream(_ context.Context, msgs []*chat.ChatCompletionMessage, opts *domain.ChatOptions, channel chan domain.StreamUpdate) (err error) {
+func (c *Client) SendStream(ctx context.Context, msgs []*chat.ChatCompletionMessage, opts *domain.ChatOptions, channel chan domain.StreamUpdate) (err error) {
+	defer close(channel)
+
 	url := fmt.Sprintf("%s/chat/completions", c.ApiUrl.Value)
 
 	payload := map[string]any{
 		"messages": msgs,
 		"model":    opts.Model,
-		"stream":   true, // Enable streaming
+		"stream":   true,
 		"stream_options": map[string]any{
 			"include_usage": true,
 		},
@@ -108,7 +110,7 @@ func (c *Client) SendStream(_ context.Context, msgs []*chat.ChatCompletionMessag
 	}
 
 	var req *http.Request
-	if req, err = http.NewRequest("POST", url, bytes.NewBuffer(jsonPayload)); err != nil {
+	if req, err = http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(jsonPayload)); err != nil {
 		err = fmt.Errorf(i18n.T("lmstudio_failed_create_request"), err)
 		return
 	}
@@ -127,8 +129,6 @@ func (c *Client) SendStream(_ context.Context, msgs []*chat.ChatCompletionMessag
 		err = fmt.Errorf(i18n.T("lmstudio_unexpected_status_code"), resp.StatusCode)
 		return
 	}
-
-	defer close(channel)
 
 	reader := bufio.NewReader(resp.Body)
 	for {
@@ -159,7 +159,6 @@ func (c *Client) SendStream(_ context.Context, msgs []*chat.ChatCompletionMessag
 			continue
 		}
 
-		// Handle Usage
 		if usage, ok := result["usage"].(map[string]any); ok {
 			var metadata domain.UsageMetadata
 			if val, ok := usage["prompt_tokens"].(float64); ok {
@@ -206,7 +205,6 @@ func (c *Client) Send(ctx context.Context, msgs []*chat.ChatCompletionMessage, o
 	payload := map[string]any{
 		"messages": msgs,
 		"model":    opts.Model,
-		// Add other options from opts if supported by LM Studio
 	}
 
 	var jsonPayload []byte
@@ -269,7 +267,6 @@ func (c *Client) Complete(ctx context.Context, prompt string, opts *domain.ChatO
 	payload := map[string]any{
 		"prompt": prompt,
 		"model":  opts.Model,
-		// Add other options from opts if supported by LM Studio
 	}
 
 	var jsonPayload []byte
@@ -326,7 +323,6 @@ func (c *Client) GetEmbeddings(ctx context.Context, input string, opts *domain.C
 	payload := map[string]any{
 		"input": input,
 		"model": opts.Model,
-		// Add other options from opts if supported by LM Studio
 	}
 
 	var jsonPayload []byte

@@ -4,13 +4,13 @@ import (
 	"context"
 	"fmt"
 	neturl "net/url"
-	"os"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 
-	"github.com/anthropics/anthropic-sdk-go"
-	"github.com/anthropics/anthropic-sdk-go/option"
+	"github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/anthropics/anthropic-sdk-go/v2/option"
 	"github.com/danielmiessler/fabric/internal/chat"
 	"github.com/danielmiessler/fabric/internal/domain"
 	"github.com/danielmiessler/fabric/internal/i18n"
@@ -18,16 +18,122 @@ import (
 	"github.com/danielmiessler/fabric/internal/plugins"
 )
 
-const defaultBaseUrl = "https://api.anthropic.com/"
+const (
+	defaultBaseUrl = "https://api.anthropic.com/"
+	anthropicHost  = "api.anthropic.com"
+)
 
 const webSearchToolName = "web_search"
 const webSearchToolType = "web_search_20250305"
 const sourcesHeader = "## Sources"
 
-func modelDisallowsSamplingParams(model string) bool {
-	// Anthropic's Opus 4.7 models reject non-default sampling parameters.
-	// Omit these params entirely for safest compatibility.
-	return strings.HasPrefix(model, "claude-opus-4-7")
+// Only these older models accept non-default sampling parameters. Claude
+// Opus 4.7 and all later models reject them, so a model that is not in this
+// list gets no temperature or top_p. New models need no change here.
+var samplingParamsAllowedModels = []string{
+	"claude-3",             // Claude 3, 3.5 and 3.7
+	"claude-opus-4-0",      // Claude Opus 4 alias
+	"claude-opus-4-2025",   // Claude Opus 4 dated ID
+	"claude-opus-4@",       // Claude Opus 4 on Vertex AI
+	"claude-sonnet-4-0",    // Claude Sonnet 4 alias
+	"claude-sonnet-4-2025", // Claude Sonnet 4 dated ID
+	"claude-sonnet-4@",     // Claude Sonnet 4 on Vertex AI
+	"claude-opus-4-1",
+	"claude-opus-4-5",
+	"claude-opus-4-6",
+	"claude-sonnet-4-5",
+	"claude-sonnet-4-6",
+	"claude-haiku-4-5",
+}
+
+// ModelAcceptsSamplingParams reports whether a Claude model accepts temperature and top_p.
+// It matches anywhere in the ID, so Bedrock (`us.anthropic.claude-sonnet-4-5-20250929-v1:0`),
+// Vertex AI (`claude-opus-4-5@20251101`) and gateway (`anthropic/claude-sonnet-4-6`) IDs
+// resolve like the plain ones. Other plugins that call Claude use it too.
+func ModelAcceptsSamplingParams(model string) bool {
+	return slices.ContainsFunc(samplingParamsAllowedModels, func(name string) bool {
+		return strings.Contains(model, name)
+	})
+}
+
+// LegacyAPIVersion is the last Claude API version that accepts temperature
+// and top_p. API version 2026-10-21 removes them and has no replacement
+// setting. SDK v2 sends 2026-10-21 and has no fields for them.
+const LegacyAPIVersion = "2023-06-01"
+
+// SamplingOptions returns the request options that send top_p or temperature
+// on a Claude request, as the model allows. Models that accept them get one
+// of the two values in the JSON body, because they reject a request that sets
+// both, and the request stays on LegacyAPIVersion. Other models get no
+// options, so their requests use the current API version.
+func SamplingOptions(opts *domain.ChatOptions) []option.RequestOption {
+	if !ModelAcceptsSamplingParams(opts.Model) {
+		return nil
+	}
+	// Send temperature also at its default value. The Fabric default is 0.7,
+	// and the API default is 1.0.
+	key, value := "temperature", opts.Temperature
+	if opts.TopP != domain.DefaultTopP {
+		key, value = "top_p", opts.TopP
+	}
+	return []option.RequestOption{
+		option.WithHeader("anthropic-version", LegacyAPIVersion),
+		option.WithJSONSet(key, value),
+	}
+}
+
+// These models reject the legacy `thinking.type=enabled` and `budget_tokens`
+// shape. Requests to them use `thinking.type=adaptive` with
+// `output_config.effort`. For the legacy shape, the API returns this error:
+//
+//	"thinking.type.enabled" is not supported for this model.
+//	Use "thinking.type.adaptive" and "output_config.effort" to control
+//	thinking behavior.
+var adaptiveThinkingPrefixes = []string{
+	"claude-opus-4-7",
+	"claude-opus-4-8",
+	"claude-opus-5",
+	"claude-sonnet-5",
+	"claude-haiku-5",
+	"claude-fable-5",
+	"claude-mythos-5",
+}
+
+// These models reject `thinking.type=disabled`, so thinking can't be turned
+// off. Claude Sonnet 5.5's lowest setting is `thinking.type=between_tools`.
+// The others get adaptive thinking at the lowest effort.
+var thinkingDisabledRejectedPrefixes = []string{
+	"claude-opus-5-5",
+	"claude-sonnet-5-5",
+	"claude-fable-5",
+	"claude-mythos",
+}
+
+func modelRejectsDisabledThinking(model string) bool {
+	return slices.ContainsFunc(thinkingDisabledRejectedPrefixes, func(prefix string) bool {
+		return strings.HasPrefix(model, prefix)
+	})
+}
+
+func modelUsesAdaptiveThinking(model string) bool {
+	return slices.ContainsFunc(adaptiveThinkingPrefixes, func(prefix string) bool {
+		return strings.HasPrefix(model, prefix)
+	})
+}
+
+// effortForBudget changes a numeric --thinking value into an effort level for
+// adaptive models, which have no budget_tokens. It returns the lowest level
+// with a budget equal to or more than tokens. Values above the high budget get
+// high. For example, `--thinking=2048` and `--thinking=medium` both give medium.
+func effortForBudget(tokens int64) anthropic.OutputConfigEffort {
+	switch {
+	case tokens <= domain.TokenBudgetLow:
+		return anthropic.OutputConfigEffortLow
+	case tokens <= domain.TokenBudgetMedium:
+		return anthropic.OutputConfigEffortMedium
+	default:
+		return anthropic.OutputConfigEffortHigh
+	}
 }
 
 func NewClient() (ret *Client) {
@@ -43,7 +149,18 @@ func NewClient() (ret *Client) {
 	ret.maxTokens = 4096
 	ret.defaultRequiredUserMessage = "Hi"
 	ret.models = []string{
-		// The following are the current supported models
+		string(anthropic.ModelClaudeFable5_2),
+		string(anthropic.ModelClaudeMythos5_2),
+		string(anthropic.ModelClaudeOpus5_5),
+		string(anthropic.ModelClaudeFable5_1),
+		string(anthropic.ModelClaudeSonnet5_5),
+		string(anthropic.ModelClaudeHaiku5_5),
+		string(anthropic.ModelClaudeMythos5_1),
+		string(anthropic.ModelClaudeMythos5),
+		string(anthropic.ModelClaudeFable5),
+		string(anthropic.ModelClaudeSonnet5),
+		string(anthropic.ModelClaudeOpus5),
+		string(anthropic.ModelClaudeOpus4_8),
 		string(anthropic.ModelClaudeOpus4_7),
 		string(anthropic.ModelClaudeSonnet4_6),
 		string(anthropic.ModelClaudeOpus4_6),
@@ -51,38 +168,39 @@ func NewClient() (ret *Client) {
 		string(anthropic.ModelClaudeOpus4_5),
 		string(anthropic.ModelClaudeHaiku4_5),
 		string(anthropic.ModelClaudeHaiku4_5_20251001),
-		string(anthropic.ModelClaudeSonnet4_20250514),
-		string(anthropic.ModelClaudeSonnet4_0),
 		string(anthropic.ModelClaudeSonnet4_5),
 		string(anthropic.ModelClaudeSonnet4_5_20250929),
-		string(anthropic.ModelClaudeOpus4_0),
-		string(anthropic.ModelClaudeOpus4_20250514),
-		string(anthropic.ModelClaudeOpus4_1_20250805),
 	}
 
+	// context1M is the beta header for the 1M-token context window. Models with
+	// a 1M window use it by default, so the header is not necessary. The code
+	// still sends the header as a precaution. If a request with the header gets
+	// an error, Send and SendStream send the request again without the header.
+	// Only models with a 1M window belong in this map.
+	//
+	// Window sizes by model:
+	// https://platform.claude.com/docs/en/build-with-claude/context-windows#context-window-sizes-by-model
+	// Sonnet 4.5, Opus 4.5, Opus 4.1, and Haiku 4.5 have a 200K window, so they
+	// are not in the map.
+	const context1M = "context-1m-2025-08-07"
 	ret.modelBetas = map[string][]string{
-		// See https://platform.claude.com/docs/en/build-with-claude/context-windows#1-m-token-context-window
-		// Claude Opus 4.7, Opus 4.6, Sonnet 4.6, Sonnet 4.5, and Sonnet 4 support a 1-million token context window.
+		string(anthropic.ModelClaudeFable5_2):  {context1M},
+		string(anthropic.ModelClaudeMythos5_2): {context1M},
+		string(anthropic.ModelClaudeOpus5_5):   {context1M},
+		string(anthropic.ModelClaudeFable5_1):  {context1M},
+		string(anthropic.ModelClaudeSonnet5_5): {context1M},
+		string(anthropic.ModelClaudeHaiku5_5):  {context1M},
+		string(anthropic.ModelClaudeMythos5_1): {context1M},
+		string(anthropic.ModelClaudeMythos5):   {context1M},
+		string(anthropic.ModelClaudeFable5):    {context1M},
+		string(anthropic.ModelClaudeOpus5):     {context1M},
+		string(anthropic.ModelClaudeSonnet5):   {context1M},
 
-		// This list can change over time as Anthropic updates their models and beta features, so we maintain it separately from the main model list
-		// for easier updates.
+		string(anthropic.ModelClaudeOpus4_8): {context1M},
+		string(anthropic.ModelClaudeOpus4_7): {context1M},
+		string(anthropic.ModelClaudeOpus4_6): {context1M},
 
-		// Claude Sonnet 4 variants (1M context support)
-		string(anthropic.ModelClaudeSonnet4_20250514): {"context-1m-2025-08-07"},
-		string(anthropic.ModelClaudeSonnet4_0):        {"context-1m-2025-08-07"},
-
-		// Claude Sonnet 4.5 variants (1M context support)
-		string(anthropic.ModelClaudeSonnet4_5):          {"context-1m-2025-08-07"},
-		string(anthropic.ModelClaudeSonnet4_5_20250929): {"context-1m-2025-08-07"},
-
-		// Claude Sonnet 4.6 (1M context support)
-		string(anthropic.ModelClaudeSonnet4_6): {"context-1m-2025-08-07"},
-
-		// Claude Opus 4.5, 4.6, and 4.7 variants (1M context support)
-		string(anthropic.ModelClaudeOpus4_5):          {"context-1m-2025-08-07"},
-		string(anthropic.ModelClaudeOpus4_6):          {"context-1m-2025-08-07"},
-		string(anthropic.ModelClaudeOpus4_7):          {"context-1m-2025-08-07"},
-		string(anthropic.ModelClaudeOpus4_5_20251101): {"context-1m-2025-08-07"},
+		string(anthropic.ModelClaudeSonnet4_6): {context1M},
 	}
 
 	return
@@ -90,7 +208,6 @@ func NewClient() (ret *Client) {
 
 // IsConfigured returns true if the API key is configured
 func (an *Client) IsConfigured() bool {
-	// Check if API key is configured
 	if an.ApiKey.Value != "" {
 		return true
 	}
@@ -129,6 +246,14 @@ func (an *Client) configure() (err error) {
 
 	opts = append(opts, option.WithAPIKey(an.ApiKey.Value))
 
+	// SDK v2 sends the key as "Authorization: Bearer", and the Claude API gets
+	// it in that header. A proxy at a custom base URL can read only X-Api-Key,
+	// as SDK v1 sent it, so a custom base URL gets the key in that header only.
+	// The API expects one credential for each request.
+	if u, err := neturl.Parse(an.ApiBaseURL.Value); an.ApiBaseURL.Value != "" && (err != nil || u.Hostname() != anthropicHost) {
+		opts = append(opts, option.WithHeader("X-Api-Key", an.ApiKey.Value), option.WithHeaderDel("Authorization"))
+	}
+
 	an.client = anthropic.NewClient(opts...)
 	return
 }
@@ -137,24 +262,43 @@ func (an *Client) ListModels(context.Context) (ret []string, err error) {
 	return an.models, nil
 }
 
-func parseThinking(level domain.ThinkingLevel) (anthropic.ThinkingConfigParamUnion, bool) {
+// parseThinking changes a thinking level into the thinking shape for model.
+// It returns a non-empty effort only for adaptive models. The caller must then
+// set params.OutputConfig.Effort, because an adaptive request has no budget
+// and gets its level from effort.
+func parseThinking(level domain.ThinkingLevel, model string) (
+	thinking anthropic.ThinkingConfigParamUnion, effort anthropic.OutputConfigEffort, ok bool) {
+
 	lower := strings.ToLower(string(level))
+	adaptive := modelUsesAdaptiveThinking(model)
+	adaptiveThinking := anthropic.ThinkingConfigParamUnion{OfAdaptive: &anthropic.ThinkingConfigAdaptiveParam{}}
+
 	switch domain.ThinkingLevel(lower) {
 	case domain.ThinkingOff:
-		disabled := anthropic.NewThinkingConfigDisabledParam()
-		return anthropic.ThinkingConfigParamUnion{OfDisabled: &disabled}, true
-	case domain.ThinkingLow, domain.ThinkingMedium, domain.ThinkingHigh:
-		if budget, ok := domain.ThinkingBudgets[domain.ThinkingLevel(lower)]; ok {
-			return anthropic.ThinkingConfigParamOfEnabled(budget), true
-		}
-	default:
-		if tokens, err := strconv.ParseInt(lower, 10, 64); err == nil {
-			if tokens >= 1 && tokens <= 10000 {
-				return anthropic.ThinkingConfigParamOfEnabled(tokens), true
+		if modelRejectsDisabledThinking(model) {
+			if strings.HasPrefix(model, "claude-sonnet-5-5") {
+				betweenTools := anthropic.NewThinkingConfigBetweenToolsParam()
+				return anthropic.ThinkingConfigParamUnion{OfBetweenTools: &betweenTools}, "", true
 			}
+			return adaptiveThinking, anthropic.OutputConfigEffortLow, true
+		}
+		disabled := anthropic.NewThinkingConfigDisabledParam()
+		return anthropic.ThinkingConfigParamUnion{OfDisabled: &disabled}, "", true
+	case domain.ThinkingLow, domain.ThinkingMedium, domain.ThinkingHigh:
+		if adaptive {
+			// The level names are also the effort names.
+			return adaptiveThinking, anthropic.OutputConfigEffort(lower), true
+		}
+		return anthropic.ThinkingConfigParamOfEnabled(domain.ThinkingBudgets[domain.ThinkingLevel(lower)]), "", true
+	default:
+		if tokens, err := strconv.ParseInt(lower, 10, 64); err == nil && tokens >= 1 && tokens <= 10000 {
+			if adaptive {
+				return adaptiveThinking, effortForBudget(tokens), true
+			}
+			return anthropic.ThinkingConfigParamOfEnabled(tokens), "", true
 		}
 	}
-	return anthropic.ThinkingConfigParamUnion{}, false
+	return anthropic.ThinkingConfigParamUnion{}, "", false
 }
 
 func (an *Client) SendStream(
@@ -163,26 +307,22 @@ func (an *Client) SendStream(
 	messages := an.toMessages(msgs)
 	if len(messages) == 0 {
 		close(channel)
-		// No messages to send after normalization, consider this a non-error condition for streaming.
+		// No messages remain after normalization. This is not an error.
 		return
 	}
 
 	params := an.buildMessageParams(messages, opts)
+	samplingOpts := SamplingOptions(opts)
 	betas := an.modelBetas[opts.Model]
-	var reqOpts []option.RequestOption
-	if len(betas) > 0 {
-		reqOpts = append(reqOpts, option.WithHeader("anthropic-beta", strings.Join(betas, ",")))
-	}
-	stream := an.client.Messages.NewStreaming(ctx, params, reqOpts...)
+	stream := an.client.Messages.NewStreaming(ctx, params, withBetas(samplingOpts, betas)...)
 	if stream.Err() != nil && len(betas) > 0 {
 		debuglog.Debug(debuglog.Basic, "Anthropic beta feature %s failed: %v\n", strings.Join(betas, ","), stream.Err())
-		stream = an.client.Messages.NewStreaming(ctx, params)
+		stream = an.client.Messages.NewStreaming(ctx, params, samplingOpts...)
 	}
 
 	for stream.Next() {
 		event := stream.Current()
 
-		// Handle Content
 		if event.Delta.Text != "" {
 			channel <- domain.StreamUpdate{
 				Type:    domain.StreamTypeContent,
@@ -190,7 +330,6 @@ func (an *Client) SendStream(
 			}
 		}
 
-		// Handle Usage
 		if event.Message.Usage.InputTokens != 0 || event.Message.Usage.OutputTokens != 0 {
 			channel <- domain.StreamUpdate{
 				Type: domain.StreamTypeUsage,
@@ -212,35 +351,37 @@ func (an *Client) SendStream(
 		}
 	}
 
-	if stream.Err() != nil {
-		fmt.Fprintf(os.Stderr, i18n.T("anthropic_stream_error"), stream.Err())
+	if streamErr := stream.Err(); streamErr != nil {
+		err = fmt.Errorf(i18n.T("anthropic_stream_error"), streamErr)
 	}
 	close(channel)
 	return
 }
 
+// withBetas returns reqOpts with an anthropic-beta header for betas.
+// It does not change reqOpts.
+func withBetas(reqOpts []option.RequestOption, betas []string) []option.RequestOption {
+	if len(betas) == 0 {
+		return reqOpts
+	}
+	return append(reqOpts, option.WithHeader("anthropic-beta", strings.Join(betas, ",")))
+}
+
 func (an *Client) buildMessageParams(msgs []anthropic.MessageParam, opts *domain.ChatOptions) (
 	params anthropic.MessageNewParams) {
 
+	maxTokens := an.maxTokens
+	if opts.MaxTokens > 0 {
+		maxTokens = opts.MaxTokens
+	}
+
 	params = anthropic.MessageNewParams{
 		Model:     anthropic.Model(opts.Model),
-		MaxTokens: int64(an.maxTokens),
+		MaxTokens: int64(maxTokens),
 		Messages:  msgs,
 	}
 
-	// Claude Opus 4.7 disallows sampling params; omit both temperature and top_p.
-	if modelDisallowsSamplingParams(opts.Model) {
-		// Intentionally omit both fields.
-	} else if opts.TopP != domain.DefaultTopP {
-		// User explicitly set TopP, so use that instead of temperature
-		params.TopP = anthropic.Opt(opts.TopP)
-	} else {
-		// Use temperature (always set to ensure Fabric's default of 0.7, not Anthropic's 1.0)
-		params.Temperature = anthropic.Opt(opts.Temperature)
-	}
-
 	if opts.Search {
-		// Build the web-search tool definition:
 		webTool := anthropic.WebSearchTool20250305Param{
 			Name:         webSearchToolName,
 			Type:         webSearchToolType,
@@ -252,14 +393,14 @@ func (an *Client) buildMessageParams(msgs []anthropic.MessageParam, opts *domain
 			webTool.UserLocation.Timezone = anthropic.Opt(opts.SearchLocation)
 		}
 
-		// Wrap it in the union:
 		params.Tools = []anthropic.ToolUnionParam{
 			{OfWebSearchTool20250305: &webTool},
 		}
 	}
 
-	if t, ok := parseThinking(opts.Thinking); ok {
+	if t, effort, ok := parseThinking(opts.Thinking, opts.Model); ok {
 		params.Thinking = t
+		params.OutputConfig.Effort = effort
 	}
 
 	return
@@ -270,21 +411,18 @@ func (an *Client) Send(ctx context.Context, msgs []*chat.ChatCompletionMessage, 
 
 	messages := an.toMessages(msgs)
 	if len(messages) == 0 {
-		// No messages to send after normalization, return empty string and no error.
+		// No messages remain after normalization. This is not an error.
 		return
 	}
 
 	var message *anthropic.Message
 	params := an.buildMessageParams(messages, opts)
+	samplingOpts := SamplingOptions(opts)
 	betas := an.modelBetas[opts.Model]
-	var reqOpts []option.RequestOption
-	if len(betas) > 0 {
-		reqOpts = append(reqOpts, option.WithHeader("anthropic-beta", strings.Join(betas, ",")))
-	}
-	if message, err = an.client.Messages.New(ctx, params, reqOpts...); err != nil {
+	if message, err = an.client.Messages.New(ctx, params, withBetas(samplingOpts, betas)...); err != nil {
 		if len(betas) > 0 {
 			debuglog.Debug(debuglog.Basic, "Anthropic beta feature %s failed: %v\n", strings.Join(betas, ","), err)
-			if message, err = an.client.Messages.New(ctx, params); err != nil {
+			if message, err = an.client.Messages.New(ctx, params, samplingOpts...); err != nil {
 				return
 			}
 		} else {
@@ -294,13 +432,12 @@ func (an *Client) Send(ctx context.Context, msgs []*chat.ChatCompletionMessage, 
 
 	var textParts []string
 	var citations []string
-	citationMap := make(map[string]bool) // To avoid duplicate citations
+	citationMap := make(map[string]bool) // To prevent duplicate citations
 
 	for _, block := range message.Content {
 		if block.Type == "text" && block.Text != "" {
 			textParts = append(textParts, block.Text)
 
-			// Extract citations from this text block
 			for _, citation := range block.Citations {
 				if citation.Type == "web_search_result_location" {
 					citationKey := citation.URL + "|" + citation.Title
@@ -320,7 +457,6 @@ func (an *Client) Send(ctx context.Context, msgs []*chat.ChatCompletionMessage, 
 	var resultBuilder strings.Builder
 	resultBuilder.WriteString(strings.Join(textParts, ""))
 
-	// Append citations if any were found
 	if len(citations) > 0 {
 		resultBuilder.WriteString("\n\n")
 		resultBuilder.WriteString(sourcesHeader)
@@ -333,27 +469,25 @@ func (an *Client) Send(ctx context.Context, msgs []*chat.ChatCompletionMessage, 
 }
 
 func (an *Client) toMessages(msgs []*chat.ChatCompletionMessage) (ret []anthropic.MessageParam) {
-	// Custom normalization for Anthropic:
-	// - System messages become the first part of the first user message.
-	// - Messages must alternate user/assistant.
-	// - Skip empty messages.
+	// Normalization rules:
+	// - The code puts system content at the start of the next user message.
+	//   It does this one time only and ignores later system messages.
+	// - Two messages in a row must not have the same role.
+	// - The code ignores empty messages.
 
 	var anthropicMessages []anthropic.MessageParam
 	var systemContent string
-
-	// Note: Claude Code spoofing is now handled in buildMessageParams
 
 	isFirstUserMessage := true
 	lastRoleWasUser := false
 
 	for _, msg := range msgs {
 		if strings.TrimSpace(msg.Content) == "" && len(msg.MultiContent) == 0 {
-			continue // Skip empty messages
+			continue
 		}
 
 		switch msg.Role {
 		case chat.ChatMessageRoleSystem:
-			// Accumulate system content. It will be prepended to the first user message.
 			systemText := messageTextFromParts(msg)
 			if systemText == "" {
 				continue
@@ -370,37 +504,34 @@ func (an *Client) toMessages(msgs []*chat.ChatCompletionMessage) (ret []anthropi
 			}
 			if isFirstUserMessage && systemContent != "" {
 				blocks = prependSystemContentToBlocks(systemContent, blocks)
-				isFirstUserMessage = false // System content now consumed
+				isFirstUserMessage = false
 			}
 			if lastRoleWasUser {
-				// Enforce alternation: add a minimal assistant message if two user messages are consecutive.
-				// This shouldn't happen with current chatter.go logic but is a safeguard.
+				// Add a short assistant message between two user messages.
+				// The chatter.go flow does not usually send this sequence.
 				anthropicMessages = append(anthropicMessages, anthropic.NewAssistantMessage(anthropic.NewTextBlock("Okay.")))
 			}
 			anthropicMessages = append(anthropicMessages, anthropic.NewUserMessage(blocks...))
 			lastRoleWasUser = true
 		case chat.ChatMessageRoleAssistant:
-			// If the first message is an assistant message, and we have system content,
-			// prepend a user message with the system content.
+			// The system content is not in a message yet. Put it in a new user
+			// message before this assistant message.
 			if isFirstUserMessage && systemContent != "" {
 				anthropicMessages = append(anthropicMessages, anthropic.NewUserMessage(anthropic.NewTextBlock(systemContent)))
 				lastRoleWasUser = true
-				isFirstUserMessage = false // System content now consumed
+				isFirstUserMessage = false
 			} else if !lastRoleWasUser && len(anthropicMessages) > 0 {
-				// Enforce alternation: add a minimal user message if two assistant messages are consecutive
-				// or if an assistant message is first without prior system prompt handling.
+				// Add a short user message between two assistant messages.
 				anthropicMessages = append(anthropicMessages, anthropic.NewUserMessage(anthropic.NewTextBlock(an.defaultRequiredUserMessage)))
 				lastRoleWasUser = true
 			}
 			anthropicMessages = append(anthropicMessages, anthropic.NewAssistantMessage(anthropic.NewTextBlock(msg.Content)))
 			lastRoleWasUser = false
 		default:
-			// Other roles (like 'meta') are ignored for Anthropic's message structure.
 			continue
 		}
 	}
 
-	// If only system content was provided, create a user message with it.
 	if len(anthropicMessages) == 0 && systemContent != "" {
 		anthropicMessages = append(anthropicMessages, anthropic.NewUserMessage(anthropic.NewTextBlock(systemContent)))
 	}
@@ -408,8 +539,8 @@ func (an *Client) toMessages(msgs []*chat.ChatCompletionMessage) (ret []anthropi
 	return anthropicMessages
 }
 
-// messageTextFromParts extracts and concatenates all text content from a message,
-// combining both the Content field and any text parts in MultiContent.
+// messageTextFromParts returns the text in Content and in the text parts of
+// MultiContent, with a newline between each.
 func messageTextFromParts(msg *chat.ChatCompletionMessage) string {
 	textParts := []string{}
 	if strings.TrimSpace(msg.Content) != "" {
@@ -423,8 +554,8 @@ func messageTextFromParts(msg *chat.ChatCompletionMessage) string {
 	return strings.Join(textParts, "\n")
 }
 
-// contentBlocksFromMessage converts a chat message into Anthropic content blocks,
-// handling text content, image URLs (both data URLs and remote URLs), and PDF attachments.
+// contentBlocksFromMessage makes Anthropic content blocks from the text, image,
+// and PDF content of a chat message. Images and PDFs can be data URLs or remote URLs.
 func contentBlocksFromMessage(msg *chat.ChatCompletionMessage) []anthropic.ContentBlockParamUnion {
 	var blocks []anthropic.ContentBlockParamUnion
 	if strings.TrimSpace(msg.Content) != "" {
@@ -448,8 +579,9 @@ func contentBlocksFromMessage(msg *chat.ChatCompletionMessage) []anthropic.Conte
 	return blocks
 }
 
-// prependSystemContentToBlocks prepends system content to content blocks. If the first
-// block is text, it merges the system content with it; otherwise, it prepends a new text block.
+// prependSystemContentToBlocks puts systemContent at the start of blocks. If the first
+// block is text, it adds systemContent and a blank line to the start of that text.
+// If not, it adds a new text block at the start.
 func prependSystemContentToBlocks(systemContent string, blocks []anthropic.ContentBlockParamUnion) []anthropic.ContentBlockParamUnion {
 	if len(blocks) == 0 {
 		return []anthropic.ContentBlockParamUnion{anthropic.NewTextBlock(systemContent)}
@@ -461,10 +593,11 @@ func prependSystemContentToBlocks(systemContent string, blocks []anthropic.Conte
 	return append([]anthropic.ContentBlockParamUnion{anthropic.NewTextBlock(systemContent)}, blocks...)
 }
 
-// contentBlockFromAttachmentURL converts an attachment URL into an Anthropic content block.
-// For data URLs, it parses the MIME type and base64 data to create image or PDF blocks.
-// For remote URLs, it creates URL-based image blocks, or PDF document blocks if the URL ends in .pdf.
-// Returns the content block and true on success, or an empty block and false if unsupported.
+// contentBlockFromAttachmentURL makes an Anthropic content block from an attachment URL.
+// A data URL gives an image block or a PDF block, from its MIME type and base64 data.
+// A remote URL gives a PDF document block if its path has a .pdf extension, and an
+// image block if not. It returns false for a data URL that it cannot parse or that
+// has an unsupported MIME type.
 func contentBlockFromAttachmentURL(url string) (anthropic.ContentBlockParamUnion, bool) {
 	if strings.HasPrefix(url, "data:") {
 		mimeType, data, ok := parseDataURL(url)
@@ -487,8 +620,8 @@ func contentBlockFromAttachmentURL(url string) (anthropic.ContentBlockParamUnion
 	return anthropic.NewImageBlock(anthropic.URLImageSourceParam{URL: url}), true
 }
 
-// parseDataURL parses an RFC 2397 data URL, extracting the MIME type and base64-encoded data.
-// Only base64-encoded data URLs are supported; URL-encoded data URLs will return ok=false.
+// parseDataURL returns the MIME type and the base64 data of an RFC 2397 data URL.
+// It returns ok=false for a data URL that is not base64-encoded.
 func parseDataURL(value string) (mimeType string, data string, ok bool) {
 	if !strings.HasPrefix(value, "data:") {
 		return "", "", false
@@ -522,9 +655,10 @@ func parseDataURL(value string) (mimeType string, data string, ok bool) {
 	return mimeType, data, true
 }
 
-// normalizeImageMimeType validates and normalizes image MIME types to those supported
-// by the Anthropic API. Supported formats: image/jpeg, image/png, image/gif, image/webp.
-// See: https://docs.anthropic.com/en/docs/build-with-claude/vision
+// normalizeImageMimeType returns the standard form of an image MIME type, or an empty
+// string if the Anthropic API does not accept the type. The API accepts image/jpeg,
+// image/png, image/gif, and image/webp.
+// See: https://platform.claude.com/docs/en/build-with-claude/vision
 func normalizeImageMimeType(mimeType string) string {
 	switch strings.ToLower(strings.TrimSpace(mimeType)) {
 	case "image/jpg", "image/jpeg":
@@ -540,11 +674,9 @@ func normalizeImageMimeType(mimeType string) string {
 	}
 }
 
-// isPDFURL checks if a URL appears to point to a PDF based on its path extension.
-// NOTE: This only checks the URL path extension (.pdf) and will not detect PDFs served
-// from extension-less endpoints (e.g., /documents/12345) or based on Content-Type headers.
-// This is an intentional limitation; callers should not assume this guarantees the
-// remote resource is actually a PDF.
+// isPDFURL returns true if the URL path has a .pdf extension. It does not send a
+// request to read the Content-Type header, so it does not find a PDF at a path
+// with no extension, such as /documents/12345.
 func isPDFURL(url string) bool {
 	parsedURL, err := neturl.Parse(url)
 	if err != nil {

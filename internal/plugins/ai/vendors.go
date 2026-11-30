@@ -25,19 +25,26 @@ type VendorsManager struct {
 	Vendors       []Vendor
 	VendorsByName map[string]Vendor
 	Models        *VendorsModels
+	modelsMu      sync.Mutex
 }
 
 // AddVendors registers one or more vendors with the manager.
 // Vendors are stored with lowercase keys to enable case-insensitive lookup.
+// Membership changes invalidate the model catalog.
 func (o *VendorsManager) AddVendors(vendors ...Vendor) {
+	o.modelsMu.Lock()
+	defer o.modelsMu.Unlock()
 	for _, vendor := range vendors {
 		name := strings.ToLower(vendor.GetName())
 		o.VendorsByName[name] = vendor
 		o.Vendors = append(o.Vendors, vendor)
 	}
+	o.Models = nil
 }
 
 func (o *VendorsManager) Clear() {
+	o.modelsMu.Lock()
+	defer o.modelsMu.Unlock()
 	o.VendorsByName = map[string]Vendor{}
 	o.Vendors = []Vendor{}
 	o.Models = nil
@@ -50,10 +57,17 @@ func (o *VendorsManager) SetupFillEnvFileContent(envFileContent *bytes.Buffer) {
 }
 
 func (o *VendorsManager) GetModels() (ret *VendorsModels, err error) {
-	if o.Models == nil {
-		err = o.readModels()
+	// Many goroutines can call GetModels, for example from the REST server.
+	// The lock makes sure that only one call reads the models.
+	o.modelsMu.Lock()
+	defer o.modelsMu.Unlock()
+	if o.Models != nil {
+		return o.Models, nil
 	}
-	ret = o.Models
+	// Do not cache a failed discovery. The next call tries the vendors again.
+	if ret, err = o.readModels(); err == nil {
+		o.Models = ret
+	}
 	return
 }
 
@@ -74,13 +88,16 @@ func (o *VendorsManager) FindByName(name string) Vendor {
 	return o.VendorsByName[strings.ToLower(name)]
 }
 
-func (o *VendorsManager) readModels() (err error) {
+// readModels returns an error if no vendors are configured or if all vendors fail.
+// If all vendors fail, it also returns the empty catalog.
+func (o *VendorsManager) readModels() (ret *VendorsModels, err error) {
 	if len(o.Vendors) == 0 {
 		err = errors.New(i18n.T("vendors_no_ai_vendors_configured_read_models"))
 		return
 	}
 
-	o.Models = NewVendorsModels()
+	ret = NewVendorsModels()
+	failed := 0
 
 	var wg sync.WaitGroup
 	resultsChan := make(chan modelResult, len(o.Vendors))
@@ -92,22 +109,24 @@ func (o *VendorsManager) readModels() (err error) {
 		go o.fetchVendorModels(ctx, &wg, vendor, resultsChan)
 	}
 
-	// Wait for all goroutines to finish
 	go func() {
 		wg.Wait()
 		close(resultsChan)
 	}()
 
-	// Collect results
 	for result := range resultsChan {
 		if result.err != nil {
+			failed++
 			fmt.Println(result.vendorName, result.err)
 		} else {
 			sort.Slice(result.models, func(i, j int) bool {
 				return strings.ToLower(result.models[i]) < strings.ToLower(result.models[j])
 			})
-			o.Models.AddGroupItems(result.vendorName, result.models...)
+			ret.AddGroupItems(result.vendorName, result.models...)
 		}
+	}
+	if failed == len(o.Vendors) {
+		err = errors.New(i18n.T("vendors_all_failed_list_models"))
 	}
 	return
 }
@@ -120,10 +139,8 @@ func (o *VendorsManager) fetchVendorModels(
 	models, err := vendor.ListModels(ctx)
 	select {
 	case <-ctx.Done():
-		// Context canceled, don't send the result
 		return
 	case resultsChan <- modelResult{vendorName: vendor.GetName(), models: models, err: err}:
-		// Result sent
 	}
 }
 
